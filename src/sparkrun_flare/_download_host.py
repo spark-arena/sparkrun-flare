@@ -1,0 +1,382 @@
+"""Host-local HF cache downloads and bounded file relay for signed rank closures."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+from http.client import IncompleteRead
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+MOUNT = "/opt/sparkrun-flare/hf"
+CHUNK = 4 * 1024 * 1024
+
+
+def progress(stage, name=None, completed=0, total=None):
+    print(
+        "SPARKRUN_FLARE_PROGRESS " + json.dumps({"stage": stage, "file": name, "bytes": completed, "total": total}),
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+class NetworkFailure(RuntimeError):
+    pass
+
+
+class Redirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        result = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if result is not None and urlsplit(req.full_url).netloc != urlsplit(newurl).netloc:
+            result.remove_header("Authorization")
+        return result
+
+
+class NoRedirect(Redirect):
+    def redirect_request(self, *args):
+        return None
+
+
+def relative(name):
+    path = PurePosixPath(name)
+    if not name or path.is_absolute() or any(part in ("", ".", "..") for part in name.split("/")) or "\\" in name:
+        raise ValueError("unsafe HF file path")
+    return str(path)
+
+
+def layout(settings):
+    home = Path(settings["cache_home"])
+    if not home.is_absolute():
+        raise ValueError("model cache must be an absolute host path")
+    root = home / "flare"
+    hub = home / "hub" / ("models--" + settings["model"].replace("/", "--"))
+    snapshot = hub / "snapshots" / settings["revision"]
+    rank = root / "sources" / settings["key"] / ("rank-" + str(settings["rank"]))
+    return root, hub, snapshot, rank
+
+
+def atomic(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def profile(settings, value):
+    if not isinstance(value, list):
+        raise ValueError("invalid publisher profile")
+    matches = [
+        row
+        for row in value
+        if row.get("namespace") == settings["publisher_namespace"]
+        and row.get("development") is False
+        and hashlib.sha256(bytes(row.get("public_key", []))).hexdigest() == settings["publisher_fingerprint"]
+    ]
+    if len(matches) != 1:
+        raise ValueError("publisher profile does not match the recipe's expected production signing key")
+    return matches
+
+
+def setup(settings):
+    root, _, snapshot, rank = layout(settings)
+    root.mkdir(parents=True, exist_ok=True)
+    if root.is_symlink() or root.stat().st_uid != os.getuid():
+        raise RuntimeError("Flare model cache must be owned by the host user and cannot be a symlink")
+    for directory in (root / "private", root / "publishers", root / "cores", rank, snapshot):
+        directory.mkdir(parents=True, exist_ok=True)
+    (root / "private").chmod(0o700)
+    token = settings.get("token") or ""
+    if any(char in token for char in "\n\r\x00"):
+        raise ValueError("HF token contains a control character")
+    atomic(root / "private" / (settings["operation"] + ".token"), token.encode())
+    config = '[paths]\ncore_cache = "' + MOUNT + '/flare/cores"\nhub_cache = "' + MOUNT + '/hub"\n'
+    atomic(root / "config.toml", config.encode())
+    if settings.get("profile") is not None:
+        atomic(
+            root / "publishers" / (settings["publisher_fingerprint"] + ".json"), json.dumps(profile(settings, settings["profile"])).encode()
+        )
+    return {"root": str(root), "rank": str(rank)}
+
+
+def scrub(settings):
+    root, _, _, _ = layout(settings)
+    (root / "private" / (settings["operation"] + ".token")).unlink(missing_ok=True)
+
+
+def request(settings, name, *, method="GET", offset=0, metadata=False):
+    root, _, _, _ = layout(settings)
+    token = (root / "private" / (settings["operation"] + ".token")).read_text()
+    endpoint = settings.get("endpoint", "https://huggingface.co").rstrip("/")
+    url = endpoint + "/" + settings["model"] + "/resolve/" + settings["revision"] + "/" + quote(relative(name), safe="/")
+    headers = {"User-Agent": "sparkrun-flare", "Accept-Encoding": "identity"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    try:
+        opener = build_opener(NoRedirect() if metadata else Redirect())
+        try:
+            response = opener.open(Request(url, headers=headers, method=method), timeout=30)
+        except HTTPError as error:
+            if metadata and error.code in (301, 302, 303, 307, 308):
+                return error
+            raise
+        return response
+    except HTTPError as error:
+        if error.code in (401, 403, 408, 429) or error.code >= 500:
+            raise NetworkFailure(f"HF HTTP {error.code} for {name}") from None
+        raise RuntimeError(f"HF HTTP {error.code} for {name}") from None
+    except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+        raise NetworkFailure(f"HF is unreachable for {name}: {type(error).__name__}") from None
+
+
+def identity(settings, name):
+    with request(settings, name, method="HEAD", metadata=True) as response:
+        headers = response.headers
+        etag = (headers.get("X-Linked-Etag") or headers.get("ETag") or "").strip('"')
+        size = int(headers.get("X-Linked-Size") or headers.get("Content-Length") or -1)
+    if len(etag) not in (40, 64) or any(c not in "0123456789abcdef" for c in etag) or size < 0:
+        raise RuntimeError("HF file has no valid content identity: " + name)
+    return {"etag": etag, "size": size}
+
+
+def verify_blob(path, info, name=None):
+    if path.stat().st_size != info["size"]:
+        raise RuntimeError("HF file length mismatch")
+    digest = hashlib.sha256() if len(info["etag"]) == 64 else hashlib.sha1()
+    if len(info["etag"]) == 40:
+        digest.update(f"blob {info['size']}\x00".encode())
+    with path.open("rb") as source:
+        completed, reported = 0, 0.0
+        while chunk := source.read(CHUNK):
+            digest.update(chunk)
+            completed += len(chunk)
+            if name and time.monotonic() - reported >= 5:
+                progress("checking content hash", name, completed, info["size"])
+                reported = time.monotonic()
+    if digest.hexdigest() != info["etag"]:
+        raise RuntimeError("HF file content hash mismatch")
+
+
+def link_snapshot(settings, name, blob):
+    _, _, snapshot, rank = layout(settings)
+    target = snapshot / relative(name)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        try:
+            target.symlink_to(os.path.relpath(blob, target.parent))
+        except FileExistsError:
+            pass
+    destination = rank / name
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if not destination.exists():
+        try:
+            os.link(blob, destination)
+        except FileExistsError:
+            pass
+    return destination
+
+
+def cached(settings, name):
+    _, _, snapshot, rank = layout(settings)
+    destination = rank / relative(name)
+    if destination.is_file() and not destination.is_symlink():
+        return destination
+    candidate = snapshot / name
+    if candidate.is_file():
+        return link_snapshot(settings, name, candidate.resolve())
+    return None
+
+
+def acquire(settings, name):
+    present = cached(settings, name)
+    if present:
+        progress("cached", name, present.stat().st_size, present.stat().st_size)
+        return present
+    if settings.get("offline"):
+        raise RuntimeError("offline: rank payload is not cached: " + name)
+    info = identity(settings, name)
+    progress("waiting for cache lock", name, 0, info["size"])
+    _, hub, _, _ = layout(settings)
+    blobs = hub / "blobs"
+    blobs.mkdir(parents=True, exist_ok=True)
+    blob = blobs / info["etag"]
+    with (blobs / (info["etag"] + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not blob.exists():
+            partial = blobs / (info["etag"] + ".incomplete")
+            offset = partial.stat().st_size if partial.exists() else 0
+            if offset > info["size"]:
+                offset = 0
+            if offset != info["size"]:
+                try:
+                    with request(settings, name, offset=offset) as response:
+                        resumed = (
+                            offset and response.status == 206 and response.headers.get("Content-Range", "").startswith(f"bytes {offset}-")
+                        )
+                        with partial.open("ab" if resumed else "wb") as target:
+                            completed, reported = (offset if resumed else 0), 0.0
+                            progress("downloading", name, completed, info["size"])
+                            while chunk := response.read(CHUNK):
+                                target.write(chunk)
+                                completed += len(chunk)
+                                if time.monotonic() - reported >= 5:
+                                    progress("downloading", name, completed, info["size"])
+                                    reported = time.monotonic()
+                except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+                    raise NetworkFailure(f"HF transfer interrupted for {name}: {type(error).__name__}") from None
+            verify_blob(partial, info, name)
+            os.replace(partial, blob)
+        else:
+            verify_blob(blob, info, name)
+    progress("download complete", name, info["size"], info["size"])
+    return link_snapshot(settings, name, blob)
+
+
+def native(settings, operation, rank=None):
+    progress("native " + operation)
+    root, _, _, directory = layout(settings)
+    primary = directory / "model.safetensors"
+    pub = root / "publishers" / (settings["publisher_fingerprint"] + ".json")
+
+    def convert(path):
+        return MOUNT + "/" + str(path.relative_to(Path(settings["cache_home"])))
+
+    argv = [
+        *settings["native"],
+        operation,
+        convert(primary),
+        convert(pub),
+        str(settings["world"]),
+        str(settings["rank"] if rank is None else rank),
+    ]
+    if operation == "accept":
+        argv.append(convert(root / "trust.toml"))
+    result = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if result.returncode:
+        raise RuntimeError("native core verification failed: " + result.stderr[-8192:])
+    progress("native " + operation + " complete")
+    return json.loads(result.stdout)
+
+
+def metadata(settings):
+    root, _, _, _ = layout(settings)
+    primary = acquire(settings, "model.safetensors")
+    del primary
+    value = json.loads(acquire(settings, "publisher.json").read_text())
+    selected = profile(settings, value)
+    atomic(root / "publishers" / (settings["publisher_fingerprint"] + ".json"), json.dumps(selected).encode())
+    plans = [native(settings, "plan", rank) for rank in range(settings["world"])]
+    return {"plans": plans, "profile": selected}
+
+
+def download(settings):
+    missing = []
+    unreachable = False
+    for name in settings["files"]:
+        if unreachable and not cached(settings, name):
+            missing.append(name)
+            continue
+        try:
+            acquire(settings, name)
+        except NetworkFailure:
+            unreachable = True
+            missing.append(name)
+    return {"missing": missing}
+
+
+def relay(settings):
+    name = settings["file"]
+    present = cached(settings, name)
+    if present:
+        size = present.stat().st_size
+        digest = hashlib.sha256()
+        with present.open("rb") as source:
+            while chunk := source.read(CHUNK):
+                digest.update(chunk)
+        info = {"etag": digest.hexdigest(), "size": size}
+        source = present.open("rb")
+    else:
+        if settings.get("offline"):
+            raise RuntimeError("offline: relay source is not cached")
+        info = identity(settings, name)
+        source = request(settings, name)
+    output = sys.stdout.buffer
+    output.write((json.dumps(info) + "\n").encode())
+    with source:
+        shutil.copyfileobj(source, output, CHUNK)
+
+
+def receive(settings):
+    raw = sys.stdin.buffer.readline(4097)
+    if len(raw) > 4096 or not raw.endswith(b"\n"):
+        raise RuntimeError("invalid relay header")
+    info = json.loads(raw)
+    etag = info["etag"]
+    if len(etag) not in (40, 64) or any(c not in "0123456789abcdef" for c in etag) or type(info["size"]) is not int or info["size"] < 0:
+        raise RuntimeError("invalid relay identity")
+    _, hub, _, _ = layout(settings)
+    blobs = hub / "blobs"
+    blobs.mkdir(parents=True, exist_ok=True)
+    blob = blobs / etag
+    with (blobs / (etag + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        fd, temporary = tempfile.mkstemp(dir=blobs)
+        try:
+            with os.fdopen(fd, "wb") as target:
+                remaining = info["size"]
+                while remaining:
+                    chunk = sys.stdin.buffer.read(min(CHUNK, remaining))
+                    if not chunk:
+                        raise RuntimeError("relay ended before the complete file arrived")
+                    target.write(chunk)
+                    remaining -= len(chunk)
+                if sys.stdin.buffer.read(1):
+                    raise RuntimeError("relay exceeded the declared file length")
+            verify_blob(Path(temporary), info)
+            if not blob.exists():
+                os.replace(temporary, blob)
+            verify_blob(blob, info)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    link_snapshot(settings, settings["file"], blob)
+
+
+def main():
+    operation = sys.argv[1]
+    settings = json.loads(sys.argv[2]) if len(sys.argv) > 2 else json.load(sys.stdin)
+    operations = {
+        "setup": setup,
+        "metadata": metadata,
+        "download": download,
+        "verify": lambda s: native(s, "verify"),
+        "accept": lambda s: native(s, "accept"),
+        "scrub": scrub,
+        "relay": relay,
+        "receive": receive,
+    }
+    result = operations[operation](settings)
+    if result is not None:
+        print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,4 @@
+include plugin.toml dev.sh
+recursive-include scripts *.py
+recursive-include examples *.yaml
+recursive-include tests *.py

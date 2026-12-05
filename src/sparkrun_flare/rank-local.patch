@@ -1,0 +1,153 @@
+--- a/flare-cli/src/cli.rs
++++ b/flare-cli/src/cli.rs
+@@ -542,6 +542,7 @@
+             controller_key: None,
+             transfer_streams: self.transfer_streams,
+             stage_only: false,
++            sparkrun_preplaced_ranks: false,
+             api_key_file: None,
+             scheduler_policy: "balanced".into(),
+             scheduler_terminal_value: None,
+@@ -731,6 +732,7 @@
+             controller_key: None,
+             transfer_streams: self.transfer_streams,
+             stage_only: false,
++            sparkrun_preplaced_ranks: false,
+             api_key_file: self.api_key_file.clone(),
+             scheduler_policy: self
+                 .scheduler_policy
+@@ -850,6 +852,10 @@
+     /// Distribute and verify rank cores, then exit before GPU initialization.
+     #[arg(long, help_heading = "Multi-host options")]
+     pub stage_only: bool,
++
++    /// Use independently acquired, rank-local cores without distributing other ranks' files.
++    #[arg(long, hide = true, requires_all = ["rank", "rendezvous"])]
++    pub sparkrun_preplaced_ranks: bool,
+ 
+     /// File containing the serving API key; overrides [server].api_key, including with an empty file.
+     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+--- a/flare-cli/src/trust.rs
++++ b/flare-cli/src/trust.rs
+@@ -55,7 +55,7 @@
+             profiles: Vec::new(),
+             hub: (&args.hub).into(),
+             trust_store: args.trust_store.clone(),
+-            rank: args.rank.filter(|&rank| rank != 0),
++            rank: args.rank.filter(|&rank| rank != 0 || args.sparkrun_preplaced_ranks),
+             tensor_parallel,
+         },
+     )?;
+--- a/flare-cli/src/distribution.rs
++++ b/flare-cli/src/distribution.rs
+@@ -74,6 +74,8 @@
+     topology: Topology,
+     streams: usize,
+     stage_only: bool,
++    #[serde(default)]
++    preplaced: bool,
+ }
+ #[derive(Serialize, Deserialize)]
+ struct Request {
+@@ -164,6 +166,11 @@
+     let mut files = Vec::new();
+     let mut specifications = Vec::new();
+     for rank in 0..world {
++        if args.sparkrun_preplaced_ranks && rank != 0 {
++            specifications.push(Vec::new());
++            files.push(Vec::new());
++            continue;
++        }
+         let ranges = runtime_core::rank_ranges(core, rank).map_err(|e| e.to_string())?;
+         let mut specs = Vec::new();
+         let mut handles = Vec::new();
+@@ -253,12 +260,17 @@
+                 tensor_parallel: signed.tensor_parallel,
+                 expected_envelope,
+                 primary: primary.clone(),
+-                directory: format!("{export}-{}-rank{rank}", specifications[rank][0].size),
++                directory: if args.sparkrun_preplaced_ranks {
++                    String::new()
++                } else {
++                    format!("{export}-{}-rank{rank}", specifications[rank][0].size)
++                },
+                 files: specifications[rank].clone(),
+                 publisher: publisher.clone(),
+                 topology: topology.clone(),
+                 streams,
+                 stage_only: args.stage_only,
++                preplaced: args.sparkrun_preplaced_ranks,
+             },
+         )?;
+     }
+@@ -385,8 +397,8 @@
+         || plan.rank != rank
+         || rank >= plan.topology.links.len()
+         || !(1..=64).contains(&plan.streams)
+-        || plan.files.is_empty()
+-        || plan.primary != plan.files[0].name
++        || plan.preplaced != args.sparkrun_preplaced_ranks
++        || (!plan.preplaced && (plan.files.is_empty() || plan.primary != plan.files[0].name))
+     {
+         return Err("invalid serving distribution plan".into());
+     }
+@@ -429,6 +441,9 @@
+             membership: Membership::Peer(membership(control)?),
+             lease,
+         });
++    }
++    if plan.preplaced {
++        return Err("preplaced rank requires its independently verified local core".into());
+     }
+     let model_root = cache::model_root(core_cache_root(args))?;
+     let entry = receive_rank(&model_root, &plan, &relay, progress, rank)?;
+@@ -1410,6 +1425,7 @@
+             topology,
+             streams: 1,
+             stage_only: true,
++            preplaced: false,
+         };
+         let model_root = tempfile::tempdir().unwrap();
+         let entry = receive_rank(
+@@ -1580,6 +1596,7 @@
+                             topology: topology.clone(),
+                             streams: 8,
+                             stage_only: true,
++                            preplaced: false,
+                         };
+                         receive_files(temporary.path(), &plan, &relays[rank]).unwrap();
+                         receive_files(temporary.path(), &plan, &relays[rank]).unwrap();
+@@ -1698,6 +1715,7 @@
+                 .unwrap(),
+             streams: 1,
+             stage_only: false,
++            preplaced: false,
+         };
+         assert!(verified_marker_matches(root, &plan, 1));
+ 
+--- a/flare-cli/src/distribution/cache_tests.rs
++++ b/flare-cli/src/distribution/cache_tests.rs
+@@ -307,6 +307,7 @@
+         topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false).unwrap(),
+         streams: 1,
+         stage_only: true,
++        preplaced: false,
+     };
+     (files, specs, plan)
+ }
+@@ -331,6 +332,7 @@
+         topology: plan.topology.clone(),
+         streams: plan.streams,
+         stage_only: plan.stage_only,
++        preplaced: plan.preplaced,
+     }
+ }
+ 
+@@ -917,6 +919,7 @@
+         topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false).unwrap(),
+         streams: 1,
+         stage_only: true,
++        preplaced: false,
+     };
+ 
+     let receive = |files: Vec<Vec<Arc<File>>>, specs: Vec<Vec<FileSpec>>| {

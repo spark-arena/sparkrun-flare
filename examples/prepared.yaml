@@ -1,0 +1,17 @@
+recipe_version: "2"
+description: Serve a pre-placed Flare TP1 package on one DGX Spark.
+runtime: flare
+container: flare:local
+flare: {}
+mode: solo
+model: /srv/flare/packages/example
+defaults:
+  package_filename: model.safetensors
+  served_model_name: flare-local
+  port: 8000
+  trust_store: /srv/flare/trust/trust.toml
+  publisher_keys:
+    - /srv/flare/trust/publisher.json
+executor_config:
+  volumes:
+    - /srv/flare/trust:/srv/flare/trust:ro

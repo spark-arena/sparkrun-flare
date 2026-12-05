@@ -1,0 +1,20 @@
+recipe_version: "2"
+runtime: flare
+container: flare:local
+mode: solo
+model: /srv/flare/packages/example-tp1
+ignition:
+  # Upstream model recipe/checkpoint selector, not the serving package path.
+  model: qwen3.8-27b
+  executable: /opt/flare/.venv/bin/ignition
+  flare_executable: /usr/local/bin/flare
+  config: /srv/flare/config.toml
+  max_concurrency: 4
+  compile_workers: 2
+defaults:
+  served_model_name: flare-local
+  port: 8000
+  trust_store: /srv/flare/trust/trust.toml
+  publisher_keys: [/srv/flare/trust/publisher.json]
+executor_config:
+  volumes: [/srv/flare/trust:/srv/flare/trust:ro]

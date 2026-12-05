@@ -1,0 +1,311 @@
+"""Small develop-next compatibility boundary for APIs not yet publicly exported."""
+
+from sparkrun.orchestration.executors.docker import DockerExecutor
+from sparkrun.api._resolve import resolve_cluster, scope_operation
+
+
+def stop_ranked(executor, hosts, cluster_id, config, dry_run, *, solo=False):
+    from sparkrun.orchestration.primitives import build_ssh_kwargs, cleanup_containers_by_host
+
+    for rank, host in enumerate(hosts):
+        name = executor.container_name(cluster_id, "solo") if solo else executor.node_container_name(cluster_id, rank)
+        results = cleanup_containers_by_host({host: [name]}, executor=executor, dry_run=dry_run, ssh_kwargs=build_ssh_kwargs(config))
+        result = results.get(host)
+        if result is None or not result.success:
+            return result.returncode if result is not None else 1
+    return 0
+
+
+__all__ = ["DockerExecutor", "resolve_cluster", "scope_operation", "stop_ranked"]
+
+
+def query_flare_status(hosts, *, ssh_kwargs=None, host_hardware=None):
+    """Parse only our distinct container suffix through core's Docker parser.
+
+    The stock Docker executor does not recognize this suffix. Consequently
+    status/stop-all/eviction attribute these resources solely to flare-docker,
+    independent of the cluster's default executor or local job metadata.
+    """
+    from dataclasses import replace
+    import json
+    import time
+    from sparkrun.core.cluster_status import ClusterStatus, HostOccupancy, with_gpu_allocations
+    from sparkrun.core.hardware import resolve_hardware
+    from sparkrun.orchestration.executors.docker import _parse_docker_ps_output
+    from sparkrun.orchestration.ssh import run_remote_scripts_parallel
+
+    ssh = ssh_kwargs or {}
+    results = (
+        run_remote_scripts_parallel(
+            hosts,
+            "docker ps --no-trunc --format '{{json .}}'\n",
+            ssh_user=ssh.get("ssh_user"),
+            ssh_key=ssh.get("ssh_key"),
+            ssh_options=ssh.get("ssh_options"),
+            timeout=ssh.get("timeout", 15),
+            quiet=True,
+            allow_local=True,
+        )
+        if hosts
+        else []
+    )
+    by_host = {result.host: result for result in results}
+    entries, errors = [], {}
+    for host in hosts:
+        result = by_host.get(host)
+        if result is None or result.returncode:
+            errors[host] = (getattr(result, "stderr", "") or "unreachable").strip()
+            continue
+        lines = []
+        for line in result.stdout.splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            name = (row.get("Names") or "").split(",", 1)[0]
+            if name.endswith("_flare"):
+                row["Names"] = name.removesuffix("_flare")
+                lines.append(json.dumps(row))
+        workloads, used = _parse_docker_ps_output("\n".join(lines), host)
+        workloads = tuple(
+            replace(
+                workload,
+                containers=tuple(
+                    replace(
+                        container,
+                        name=container.name + "_flare",
+                        role=container.role if container.role == "solo" else container.role + "_flare",
+                    )
+                    for container in workload.containers
+                ),
+            )
+            for workload in workloads
+        )
+        hardware = (host_hardware or {}).get(host) or resolve_hardware()
+        capacity = hardware.total_gpus
+        entries.append(
+            with_gpu_allocations(
+                HostOccupancy(host=host, workloads=workloads, used_slots=used, free_slots=max(capacity - used, 0)), capacity
+            )
+        )
+    return ClusterStatus(hosts=tuple(entries), executor="flare-docker", queried_at=time.time(), errors=errors)
+
+
+def resolve_build_host(hosts, transfer_mode, config, ssh_kwargs, dry_run):
+    from sparkrun.orchestration.primitives import build_ssh_kwargs
+    from sparkrun.orchestration.distribution import resolve_auto_transfer_mode
+
+    ssh = ssh_kwargs if ssh_kwargs is not None else build_ssh_kwargs(config)
+    mode = resolve_auto_transfer_mode(transfer_mode, list(hosts), ssh_kwargs=ssh, dry_run=dry_run).mode
+    if mode == "pull":
+        raise ValueError("source-built images require local, push, or delegated transfer; pull requires an explicit container")
+    return (hosts[0], ssh) if mode == "delegated" else ("localhost", {})
+
+
+def build_session(ssh):
+    from sparkrun.transports.session import SshHostSession
+
+    return SshHostSession(**{key: ssh[key] for key in ("ssh_user", "ssh_key", "ssh_options") if key in ssh})
+
+
+def require_preparation_trust(context):
+    from sparkrun.core.launcher import resolve_recipe_trust
+
+    if not context.options.dry_run and not resolve_recipe_trust(context.plan.recipe, context.options.trust, sctx=context.sctx):
+        raise ValueError("flare recipe preparation requires a trusted recipe source or --trust")
+
+
+def detect_platform(hosts, config=None, ssh_kwargs=None, dry_run=False):
+    import json
+    from importlib.resources import files
+    from sparkrun.orchestration.primitives import build_ssh_kwargs
+
+    if dry_run:
+        return "auto"
+    session = build_session(ssh_kwargs if ssh_kwargs is not None else build_ssh_kwargs(config))
+    try:
+        platforms = set()
+        for host in hosts:
+            result = session.execute(
+                host,
+                ["python3", "-c", files("sparkrun_flare").joinpath("_managed_host.py").read_text(), "probe"],
+                input_data=b"{}",
+                timeout=30,
+            )
+            if result.returncode:
+                raise RuntimeError(result.stderr.decode(errors="replace"))
+            platforms.add(json.loads(result.stdout)["platform"])
+        if len(platforms) != 1:
+            raise ValueError("Flare ranks require matching host CPU architectures")
+        return platforms.pop()
+    finally:
+        session.close()
+
+
+def preparation_address(context, ssh_kwargs):
+    from sparkrun.orchestration.infiniband import detect_ib_for_hosts
+
+    if context.options.dry_run:
+        return "<HEAD_IP>"
+    network = detect_ib_for_hosts(
+        list(context.plan.host_list),
+        ssh_kwargs=ssh_kwargs,
+        mgmt_interface=context.plan.cluster.mgmt_interface,
+        topology=context.options.topology,
+    )
+    head = context.plan.host_list[0]
+    address = network.ib_ip_map.get(head) or network.mgmt_ip_map.get(head)
+    if not address:
+        raise ValueError("Sparkrun could not discover a reachable head IPv4 address")
+    return address
+
+
+def stage_auxiliary_image(context, reference, *, serving=False):
+    import copy
+    from sparkrun.core.image_preparation import prepare_images, stage_prepared_images
+    from sparkrun.orchestration.distribution import resolve_auto_transfer_mode
+
+    scoped, ssh = scope_operation(context.plan.cluster, sctx=context.sctx, prepare=False)
+    hosts = list(context.plan.host_list)
+    recipe = copy.copy(context.plan.recipe)
+    recipe.container, recipe.builder, recipe.containers = reference, "", []
+    mode = resolve_auto_transfer_mode(context.options.transfer_mode or "auto", hosts, ssh_kwargs=ssh, dry_run=context.options.dry_run).mode
+    prepared = prepare_images(
+        recipe,
+        context.plan.runtime,
+        hosts,
+        config=scoped.config,
+        run_builder=False,
+        images_by_node=(reference,) * len(hosts),
+        dry_run=context.options.dry_run,
+    )
+    stage_prepared_images(
+        prepared,
+        recipe,
+        hosts,
+        str(scoped.config.hf_cache_dir),
+        scoped.config,
+        transfer_mode=mode,
+        dry_run=context.options.dry_run,
+        stage_models=False,
+        mgmt_interface=context.plan.cluster.mgmt_interface,
+        offline=bool(context.plan.offline and context.plan.offline.offline),
+    )
+
+    if serving and not context.options.dry_run:
+        from sparkrun.core.launcher import _verify_image_command_passthrough
+
+        for host in hosts:
+            _verify_image_command_passthrough(
+                recipe,
+                reference,
+                [host],
+                ssh,
+                runtime=context.plan.runtime,
+                cluster=context.plan.cluster,
+                config=scoped.config,
+                executor_config=context.options.executor_overrides(),
+                rootless=not context.options.rootful,
+                auto_user=not context.options.rootful,
+                host_hardware=context.plan.host_hardware.get(host),
+                v=context.sctx.variables,
+            )
+
+
+def prepare_runtime_activation(context, state):
+    """Delegate the strategy's submission to the existing Flare runtime."""
+    import copy
+    from sparkrun.orchestration.executor import resolve_executor
+    from sparkrun.plugins import resolve_distributed_image
+    from .managed import PACKAGE_MOUNT, TRUST_MOUNT
+
+    execution = context.execution
+    options, plan = execution.options, execution.plan
+    scoped, ssh = scope_operation(plan.cluster, sctx=execution.sctx, prepare=False)
+    runtime = copy.copy(plan.runtime)
+    executors = {}
+    for host in context.hosts:
+        executor = resolve_executor(
+            recipe=plan.recipe,
+            cluster=plan.cluster,
+            runtime=runtime,
+            config=scoped.config,
+            cli_overrides=options.executor_overrides(),
+            rootless=not options.rootful,
+            auto_user=not options.rootful,
+            v=execution.sctx.variables,
+        )
+        if executor.executor_name != "flare-docker":
+            raise ValueError("Flare requires executor: flare-docker")
+        if len(context.hosts) > 1:
+            executor.config.network = "host"
+            executor.config.devices = list(dict.fromkeys([*(executor.config.devices or ()), "/dev/infiniband"]))
+        if state.get("published"):
+            from .download import MOUNT
+
+            volumes = list(executor.config.volumes or ())
+            if any((mount.split(":")[1] if ":" in mount else mount) == MOUNT for mount in volumes):
+                raise ValueError("executor volumes cannot override Flare's published model-cache mount")
+            executor.config.volumes = volumes + [f"{state['cache_dirs'][host]}:{MOUNT}:rw"]
+        if state.get("managed"):
+            root = state["facts"][host]["root"]
+            key = state["key"]
+            required = {PACKAGE_MOUNT: f"{root}/packages/{key}", TRUST_MOUNT: f"{root}/public/{key}"}
+            volumes = list(executor.config.volumes or ())
+            for mount in volumes:
+                parts = mount.split(":")
+                if (parts[1] if len(parts) > 1 else parts[0]) in required:
+                    raise ValueError("executor volumes cannot override Flare's managed package/trust mounts")
+            executor.config.volumes = volumes + [f"{source}:{target}:ro" for target, source in required.items()]
+        if not options.dry_run:
+            ref = context.images_by_node[len(executors)]
+            resolved = resolve_distributed_image(ref, host, ssh_kwargs=ssh)
+            if resolved.startswith("sha256:"):
+                executor.bind_image_references({ref: resolved})
+        executor.prepare_launch(extra_opts=list(options.extra_docker_opts or ()))
+        executors[host] = executor
+    executor = executors[context.hosts[0]]
+    executor.bind_host_executors(executors)
+    runtime.executor = executor
+    cluster_env = plan.cluster.resolve_env() if getattr(plan.cluster, "env", None) else {}
+    kwargs = dict(
+        hosts=list(context.hosts),
+        image=context.container_image,
+        serve_command=context.serve_command,
+        recipe=plan.recipe,
+        overrides={**(options.overrides or {}), "port": context.serve_port},
+        cluster_id=context.cluster_id,
+        executor=executor,
+        config=scoped.config,
+        dry_run=options.dry_run,
+        detached=options.detached,
+        follow=options.follow,
+        init_port=options.init_port,
+        env={**cluster_env, **(plan.recipe.env or {})},
+        cache_dir=context.effective_cache_dir,
+        comm_env=context.comm_env,
+        ib_ip_map=context.ib_ip_map,
+        ib_iface_map=context.ib_iface_map,
+        cluster=plan.cluster,
+        placement=plan.placement,
+        trust=True,
+        extra_docker_opts=list(options.extra_docker_opts or ()),
+        progress=execution.sctx.progress,
+    )
+    return runtime, kwargs
+
+
+def preparation_seccomp():
+    from sparkrun.orchestration.executors._seccomp import io_uring_profile
+
+    return io_uring_profile()
+
+
+def published_cache_dirs(context, ssh):
+    from sparkrun.core.launcher import resolve_effective_cache_dir
+
+    scoped, _ = scope_operation(context.plan.cluster, sctx=context.sctx, prepare=False)
+    explicit = context.options.cache_dir or getattr(context.plan.cluster, "cache_dir", None)
+    return {
+        host: resolve_effective_cache_dir(explicit, [host], ssh, scoped.config, dry_run=context.options.dry_run)
+        for host in context.plan.host_list
+    }

@@ -1,0 +1,19 @@
+Sparkrun Flare
+Copyright 2026 Spark Arena contributors
+
+The development environment workflow is based on OCI Relay,
+Copyright 2026 Spark Arena contributors, under the Apache License, Version 2.0.
+Source: https://github.com/spark-arena/oci-relay
+Affected paths: dev.sh, scripts/prepare-host.py, scripts/dev-environment.py,
+tests/conftest.py, tests/test_prepare_host.py, tests/test_dev_environment.py.
+Changes select develop-next, verify the Flare runtime, and isolate plugin state.
+
+Hyperflare is a separate project: https://github.com/NVIDIA/hyperflare-inference.
+Official model recipes: https://github.com/local-inference-lab/hyperflare-recipes.
+The native rank planner tests adapt the signed fixture in
+flare-cli/src/hub_fixtures.rs at revision 45e1c1ad684fa35216e4d29fdf55e9775e3fba3b.
+Copyright 2026 NVIDIA CORPORATION & AFFILIATES and Flare community contributors,
+under the Apache License, Version 2.0. The bundled rank-local.patch changes
+Flare's CLI bootstrap; GPU execution remains in the separately built runtime.
+This distribution does not bundle the Flare runtime, official model recipes,
+or model weights.

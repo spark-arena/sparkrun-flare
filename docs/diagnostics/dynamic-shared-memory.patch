@@ -1,0 +1,27 @@
+--- a/helios/src/runtime_package/mod.rs
++++ b/helios/src/runtime_package/mod.rs
+@@ -577,6 +577,9 @@
+                 driver.check("cuEventCreate", (driver.event_create)(&mut event, 2))?;
+                 self.events.insert(name.clone(), event);
+             }
++            let mut dynamic_limits: HashMap<usize, u32> = package.functions.iter().map(|f| {
++                (f.id, f.attributes.iter().find(|a| a[0] == 8).map(|a| a[1].max(0) as u32).unwrap_or(0))
++            }).collect();
+             for graph in &package.graphs {
+                 let mut handle = null_mut();
+                 driver.check("cuGraphCreate", (driver.graph_create)(&mut handle, 0))?;
+@@ -610,6 +613,14 @@
+                                 .collect::<Result<Vec<_>>>()?;
+                             let mut pointers: Vec<_> =
+                                 storage.iter_mut().map(|a| a.as_mut_ptr().cast()).collect();
++                            let limit = dynamic_limits.entry(*function).or_default();
++                            if *shared > *limit {
++                                driver.check(
++                                    "cuFuncSetAttribute(dynamic shared memory)",
++                                    (driver.function_attribute)(self.functions[function], 8, *shared as i32),
++                                )?;
++                                *limit = *shared;
++                            }
+                             let mut params = KernelParams {
+                                 function: self.functions[function],
+                                 grid: *grid,

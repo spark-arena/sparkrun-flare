@@ -1,0 +1,731 @@
+# Sparkrun Flare
+
+An external Sparkrun plugin for
+[NVIDIA Hyperflare](https://github.com/NVIDIA/hyperflare-inference): prebuilt serving images with source-build fallback,
+Ignition preparation, single-host or multi-host serving, and coordinated shutdown. All
+integration code lives in this repository. The upstream CLI and plugin runtime
+remain named `flare`.
+
+Each host runs one rank on one visible NVIDIA GPU. Single-host TP1 works with
+compatible NVIDIA hardware; multi-host TP requires Linux ARM64 builds and RoCE,
+including DGX Spark. The package fixes its topology, GPU architecture and graph
+capacities.
+
+## Install the plugin
+
+Install the plugin into an existing compatible Sparkrun environment
+(`sparkrun>=0.4.3,<0.5`, Python 3.12 or newer):
+
+```sh
+sparkrun plugins add https://github.com/spark-arena/sparkrun-flare --enable
+sparkrun plugins list --check
+sparkrun flare --help
+```
+
+Review and accept Sparkrun's source-trust prompt. Core 0.4.3 or newer is required
+for the plugin's structured feedback API integration.
+
+Update an installed copy with:
+
+```sh
+sparkrun plugins update flare
+```
+
+Git installs use `main` by default. Add `--ref TAG_OR_COMMIT` to select a release
+or a full commit ID. The plugin runs on the Sparkrun controller. Serving hosts
+need Docker, NVIDIA Container Toolkit, and a compatible NVIDIA driver; the plugin
+pulls the latest compatible Flare serving image when a recipe omits `container:`.
+If no compatible published image is available, it reports a local source-build fallback. Multi-host serving also
+needs working RoCE networking. No developer checkout is needed to use the plugin.
+
+## Run published Flare cores from Hugging Face
+
+Published `*-FLARE` repositories already contain signed runtime cores. Use
+`flare.download` to serve them without Ignition preparation:
+
+```yaml
+recipe_version: "2"
+runtime: flare
+model: local-inference-lab/Inkling-2-Mini-FLARE
+model_revision: 5be79544bb1a066220154bdeb8534fd5ffea9a40
+max_nodes: 1
+flare:
+  download:
+    publisher_namespace: local-inference-lab
+    publisher_fingerprint: 937c0143f6856d3ee8ad164f62e3d804bd825d7a8750d0accb9a5849f703a8c1
+defaults:
+  tensor_parallel: 1
+  max_num_seqs: 16
+  memory_limit: "-8G"
+  mtp_draft_tokens: 7
+```
+
+Save the example as `inkling-2-mini-flare.yaml`. The pinned revision is the
+single-Spark `gb10` core. A model repository's `main` branch may contain only its
+model card; select a commit from the hardware branch containing the actual core.
+`model_revision` must be a full commit SHA. For a multi-host core, set
+`tensor_parallel`, `min_nodes`, and `max_nodes` to its prepared rank count.
+For a single-host core, use `max_nodes: 1`; `min_nodes` defaults to one.
+
+The public served-model name defaults to the full HF ID in `model:`, including
+for published cores whose metadata contains a shorter alias. Set
+`defaults.served_model_name` or pass `-o served_model_name=ALIAS` to choose an
+explicit alias.
+
+On the first encounter with a publisher and fingerprint, Sparkrun verifies the
+signed metadata, shows the publisher name, namespace, full SHA-256 fingerprint,
+and recorded model license, then asks whether to trust them. Answering `yes`
+remembers that key for future Flare runs. The prompt defaults to `no`; declining
+stops the run before model payload downloads.
+
+```sh
+sparkrun run inkling-2-mini-flare.yaml --hosts spark-a
+```
+
+Accepted public keys are stored on the controller in
+`~/.config/sparkrun/flare/publishers.json` (or under the configured Sparkrun config
+root). Approval applies to the exact publisher namespace and fingerprint across
+recipes and serving hosts. A different fingerprint or namespace requires a new
+confirmation. After each rank is verified, Flare's native trust API records the
+acceptance in that host's `<HF cache>/flare/trust.toml`; new hosts receive the
+controller's remembered approval without another prompt. Signature checks still
+run on every load.
+
+Untrusted recipe sources separately require Sparkrun's `--trust`. That flag and
+`--yes` do not accept a model publisher. For unattended first use, supply both
+exact publisher overrides explicitly; previously accepted keys also work without
+a terminal:
+
+```sh
+sparkrun run inkling-2-mini-flare.yaml --hosts spark-a \
+  -o dangerously_approve_key=937c0143f6856d3ee8ad164f62e3d804bd825d7a8750d0accb9a5849f703a8c1 \
+  -o dangerously_accept_publisher=local-inference-lab
+```
+
+Dry runs neither prompt nor save publisher trust.
+
+Each host downloads only the signed companion files its rank consumes. The
+controller first obtains the bounded primary metadata and publisher profile,
+authenticates each rank's dependencies with the pinned Helios library, and
+shares that metadata. Rank zero also keeps only its own payload closure.
+If a peer cannot reach HF, missing files stream from HF through the head and
+controller to that peer; the head retains no full peer payload copy. Hash or
+signature failures abort acquisition rather than trigger this network fallback.
+Shared containers are downloaded where required by the signed file layout.
+
+Files use the configured Sparkrun HF model cache (`--cache-dir`, the cluster's
+`cache_dir`, or the host's normal HF location). Downloads populate standard
+`hub/models--ORG--REPO/blobs` and commit snapshots. Each rank's snapshot can be
+partial. Hard links under `flare/sources/KEY/rank-N` expose the selected files to
+Flare without duplicating payload bytes or relying on snapshot symlinks. Flare
+configuration, native cache state, and publisher trust live under the same cache
+root's `flare` directory. Locally prepared cores retain the separate
+`~/.cache/sparkrun/flare` workflow described below.
+
+Downloads resume incomplete blobs, reuse matching cached files, and verify every
+selected rank before workload replacement. Per-host messages show rank, file,
+bytes, percentage, cache reuse, hashing, native verification, and relay activity.
+Long operations also report a heartbeat rather than leaving the terminal silent.
+Native verification runs concurrently across TP hosts. Every rank must verify
+and agree on the signed core and envelope before any rank records native trust
+acceptance; a failure cancels outstanding verification and prevents activation.
+
+Progress is published through Sparkrun's public `get_feedback` API, so phase
+messages and byte counters appear at default CLI verbosity and reach library or
+daemon subscribers. Image preparation reports build-lock waits, source checkout,
+compilation, cache reuse, verification, and the build host's full log path. Silent
+work emits a heartbeat every ten seconds. Use `-vvv` for debug details, including
+the resolved build identity. Reporters are bound before worker threads start so
+per-host events stay attached to the calling operation. Offline operation requires all of
+the selected files and metadata already cached. `flare.download.timeout` bounds
+the overall acquisition (default: 14,400 seconds). API tokens travel through
+private temporary host files and are removed afterward; serving needs no HF token.
+
+Published and source-built serving images include a CPU metadata planner and a focused native
+bootstrap extension for independently verified rank-local cores. A supplied
+`container:` must provide those same capabilities. The extension preserves
+native signature checks and requires all ranks to agree on the signed envelope;
+it does not change GPU execution or model computation.
+
+### Memory planning for prepared cores
+
+Prepared HF repositories may omit Transformers architecture configuration. In
+that case, point Sparkrun's estimator at the original checkpoint in the recipe:
+
+```yaml
+metadata:
+  base_model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+  base_model_revision: 08c8657f02291e11b6f6b63e0e16014f8e748518
+  max_model_len: 1048576
+  quantization: mxfp4
+```
+
+This requires Sparkrun core with `metadata.base_model` support. It reads small
+HF configuration files, including nested text architecture and compressed MLA
+cache fields. Metadata values you supply take precedence. `max_model_len` here
+is an estimation input, not a Flare flag or a change to the prepared core's
+capacity. Downloads, signatures, serving, and the default API model name continue
+to use the top-level prepared model ID and its revision.
+
+The base reference does not copy the original checkpoint's weight size or cache
+precision into the prepared-core estimate. Set `metadata.model_vram` or
+`model_params` plus `model_dtype` only when the prepared core's GPU residency is
+known. For the pinned DeepSeek gb10 core, the registry recipe uses the maximum
+recorded fixed DEVICE allocation across its four authenticated rank bodies,
+multiplied by TP, as `model_vram`. This includes fixed model buffers and excludes
+mapped-host allocations and runtime-sized caches. Otherwise weights remain
+unknown. Compressed MLA KV estimates remain lower bounds where auxiliary caches
+are not sized, so that fit is still unverified.
+
+
+## One recipe, one run
+
+Use an HF model ID in `model:` and, preferably, pin `model_revision`. A `flare:`
+mapping selects managed preparation. No `mode:`, host paths, executable paths,
+network addresses, trust files, or executor settings are needed:
+
+```yaml
+recipe_version: "2"
+runtime: flare
+min_nodes: 2
+model: local-inference-lab/Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD
+model_revision: dc5b8ab2fa14bc4fecd6886273b7ebc6095662e2
+flare:
+  prepare:
+    max_concurrency: 4
+    compile_workers: 2
+defaults:
+  tensor_parallel: 2
+  port: 8000
+```
+
+Run against the default cluster, a named cluster, or explicit hosts:
+
+```sh
+sparkrun run examples/self-contained-multi-node.yaml
+sparkrun run examples/self-contained-multi-node.yaml --cluster two-sparks
+sparkrun run examples/self-contained-multi-node.yaml --hosts spark-a,spark-b
+sparkrun run examples/self-contained-multi-node.yaml --hosts spark-a,spark-b --dry-run
+```
+
+See [the single-host example](examples/self-contained.yaml) and
+[the multi-host example](examples/self-contained-multi-node.yaml). `flare: {}`
+is sufficient when upstream preparation defaults suit the model. Model support
+comes from the pinned upstream Ignition implementation; an HF ID is not a promise
+that every model architecture is supported. The original model ID remains in
+Sparkrun's workload identity, labels, metadata, and default served-model name.
+
+The plugin performs these steps:
+
+1. Discover CPU architecture, GPU 0 identity/capability, and RDMA availability on
+   the selected hosts. Detect the preparation head address through Sparkrun's
+   interface discovery, preferring the fabric address and then management IP.
+2. Build or reuse the serving image and a separate preparation image from the
+   pinned core and recipe sources. The preparation image installs Python 3.12,
+   Ignition, the official recipe catalog, Python dependencies (including cuTile
+   and its compiler), CUDA development tools,
+   Rust, Flare, and compiler/system libraries. Sparkrun distributes the images to the selected hosts.
+3. Provision private host state, local signing credentials, a shared preparation
+   token, and configuration. Download and verify the pinned HF checkpoint on the
+   head before export/join; peers read checkpoint ranges from the head. Export
+   and join run in temporary GPU containers.
+   Ignition publishes an immutable entry in its core cache; the plugin stages
+   that exact entry as a standalone directory, verifies it, and copies and
+   atomically publishes the complete package on every host.
+4. Use Sparkrun's runtime launch and shutdown machinery, with automatic host
+   networking, multi-host RDMA devices, and read-only package/trust mounts.
+
+Hosts need Linux, Python 3.12+, GNU tar, Docker, the NVIDIA driver and NVIDIA
+Container Toolkit. They do **not** need host installations of Ignition, Flare,
+uv, Rust, or the CUDA compiler. Preparation containers mount the host passwd
+file read-only so native Flare can resolve the SSH user's UID. The image-build machine additionally needs Git,
+Docker with BuildKit, and access to the source and image/dependency registries.
+Image builds use host networking, including on hosts without a Docker bridge.
+`HF_TOKEN` follows Sparkrun's normal credential resolution; it is sent through
+the host session into a private temporary environment file and removed after
+preparation. It is never put into a recipe, image layer, or serving container.
+
+## Defaults and overrides
+
+| Setting | Default / behavior |
+| --- | --- |
+| `flare.version` | `1` |
+| `flare.build.git_url` | `https://github.com/NVIDIA/hyperflare-inference.git` |
+| `flare.build.git_revision` | `main`: prefer the latest compatible published serving image; otherwise resolve upstream main to a full commit SHA |
+| `flare.build.recipes_git_url` | `https://github.com/local-inference-lab/hyperflare-recipes.git` |
+| `flare.build.recipes_git_revision` | `97c88117c32697b88a1b1eb09415e4a130d33e98` |
+| `flare.build.platform` | `auto`, detected on the serving hosts; an explicit `linux/arm64` or `linux/amd64` must match |
+| `flare.build.timeout` | **3600 seconds per image build**, including its lock wait |
+| `flare.prepare.timeout` | **7200 seconds** for checkpoint download, package capture, staging, transfer, and verification |
+| `flare.prepare.port` | Try **29630**, otherwise select an available head port; an explicitly supplied busy port is rejected |
+| `defaults.port` | **8000**, the serving HTTP port |
+| `--init-port` | **25000**, Sparkrun's separate serving-rank rendezvous port |
+
+Managed `flare.prepare` accepts `max_concurrency`, `compile_workers`,
+`prefill_chunk_size`, `image_concurrency`, `no_compile`, `no_mtp`, and
+`language_model_only`, `autotune_effort` (`off`, `default`, `audit`),
+`lock_gpu_clocks`, and `reuse_weights`, plus the timeout and optional preparation
+port above. `reuse_weights` requires a compatible core in Ignition's cache.
+Omitted capacity/compiler settings use upstream defaults and automatic sizing.
+Do not repeat the source model in `flare.prepare.model`: use top-level `model`
+and `model_revision`. Host executable/config paths and a hard-coded rendezvous
+are unnecessary in managed recipes. Unknown settings are rejected.
+
+An explicit `container:` supplies the **serving** image and disables its fallback
+build. A failed pull never silently switches to a source build. Managed HF
+preparation still needs its separate preparation image. Omit `container:` to
+prepare both images automatically. `builder: flare` is registered for explicitly
+selected builder workflows; it is unnecessary with the `flare:` mapping.
+
+The default first checks `ghcr.io/spark-arena/sparkrun-flare:latest`. It requires
+both Linux architectures and checks the selected image's upstream source,
+Dockerfile, patch, helper, build format, and CPU architecture against this plugin.
+The run pins the image index digest and records its exact upstream commit, even
+if `latest` changes during preparation. Serving and preparation images use that
+same immutable commit. This avoids compiling locally when upstream main advances
+before the next successful CI publication. A missing, unreachable, or incompatible
+`latest` reports a fallback: resolve official upstream main, try its exact image,
+then compile locally if that image is unavailable. A pulled image with conflicting
+identity or architecture fails validation.
+
+Set `flare.build.git_revision` to a full commit SHA to pin source explicitly and
+skip `latest` selection. The official recipe source remains pinned separately. Dry runs
+do not contact Git. Offline runs reuse the saved main resolution under the
+controller cache's `flare/source-*.json` and require the corresponding images to
+already be cached. An online resolution failure does not silently use stale
+source: retry, select offline mode, or supply an explicit commit.
+
+### Published serving images
+
+The [container image workflow](.github/workflows/container-images.yml) polls
+official upstream main every 30 minutes and also runs when bundled build inputs
+change on this repository's main branch. Native ARM64 and AMD64 runners build
+the serving CLI, the rank-local bootstrap patch, and CPU metadata helper. It
+publishes the combined manifest only after both builds and CPU startup checks
+succeed. An unchanged, complete publication skips compilation. Manual dispatch
+supports an exact upstream commit and forced rebuilding.
+
+| Reference under `ghcr.io/spark-arena/sparkrun-flare` | Purpose |
+| --- | --- |
+| `latest` | Latest successful build tracking upstream main; default discovery alias |
+| `git-<24-hex-build-hash>` | Exact upstream commit plus bundled serving inputs, shared by both architectures |
+| `git-<24-hex-build-hash>-arm64` / `-amd64` | Individual native build outputs used to assemble the manifest |
+| `upstream-<full-commit-SHA>` | Convenience alias for the latest plugin build at that upstream commit |
+| `@sha256:<index-digest>` | Immutable image selected from `latest` for a run |
+
+The build hash includes the Dockerfile, patch, and helper; it is not a shortened
+upstream SHA. Per-platform image labels retain the complete identity and upstream
+SHA. Local cache tags remain `sparkrun-flare:git-<platform-build-hash>-arm64` or
+`-amd64`; these include CPU architecture in their hash and differ from registry
+tags. The `latest` and `upstream-*` aliases can move; exact build tags and digests
+are the references used for reproducible selection.
+
+The serving image excludes model weights and the Python/CUDA preparation stack.
+Managed checkpoint preparation still builds its separate, larger preparation
+image locally. Normal prepared-core recipes use the smaller published serving
+image and download model files separately into the HF cache.
+
+Maintainers: after pushing this workflow to the default branch, run it once and
+set the resulting GHCR package's visibility to **Public** so end users can pull
+anonymously. The workflow uses the repository's `GITHUB_TOKEN` with package-write
+permission; no separate registry secret is needed. Package visibility is separate
+from repository visibility; see [GitHub's Container registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
+
+Images are cached by source,
+resolved architecture, purpose, build format, and the corresponding bundled
+Dockerfile. The preparation image identity also includes the recipe source;
+changing only that source preserves the serving image cache. The recipe lockfile
+supplies the Python dependency baseline. During the image build, uv resolves it
+with Ignition and Heliopause from the selected core checkout and FlashInfer from
+that core's pinned source declaration, then checks the installed dependencies.
+Labels and architecture are checked before reuse,
+builds are serialized, and failed builds do not publish their final cache tag.
+Build logs remain under `~/.cache/sparkrun-flare/images/` on the build machine.
+
+Build location follows Sparkrun's transfer mode: `delegated` builds on the head;
+`local` and `push` build on the controller; `auto` uses Sparkrun's choice. For a
+controller with a different CPU architecture, use `--transfer-mode delegated`
+or configure Docker cross-platform emulation. Managed source builds cannot use
+pull-only transfer mode. Multi-host Flare requires ARM64 and RoCE on every host.
+
+`prefix_cache_disk_transport` is rejected because the pinned native CLI removed
+that option. Omit it to use upstream's disk cache transport.
+
+## Managed cache and trust
+
+State lives under `~/.cache/sparkrun/flare` for each host's SSH user. Upstream calls
+prepared packages **cores**. The plugin configures `paths.core_cache` and uses
+the same configuration for export, join, and inspection. Existing plugin recipe
+keys such as `package_filename` and managed directory names are unchanged. Package
+identity includes the HF model/revision, source/image, capture settings, and
+ordered GPU topology. A changed identity gets a new directory automatically.
+Repeat runs verify the receipt, hash the payloads, and inspect each rank before
+reuse. Corrupt, incomplete, or mismatched existing outputs are never overwritten.
+Use pinned model revisions: mutable HF branches are not polled for new weights
+when a matching package is already cached.
+
+The plugin creates the upstream local-development signing key on the preparation
+head and accepts **that local export key** in its managed trust store. Only the
+public verification profile and trust entry are sent to peers and mounted into
+serving containers. Private signing keys stay in host-private state and are
+available only to preparation containers. Neither arbitrary external publishers
+nor downloaded prebuilt packages receive automatic approval. The plugin refuses
+a changed key at an existing managed trust location.
+
+`trust_store`, `publisher_keys`, and trust volumes therefore do not belong in a
+managed HF recipe. They remain available for externally prepared packages,
+using the absolute-directory workflow below. Sparkrun's trust gate also applies:
+URL recipes and untrusted registry recipes need `--trust` before executing the
+plugin's build/preparation steps.
+
+A cache miss requires idle GPUs. Capture runs before Sparkrun's replacement
+barrier and never evicts a serving workload; stop that workload first if a fresh
+capture needs its GPU. Reuse performs no GPU capture. Managed preparation owns
+physical GPU 0 on each host and rejects other placements. A host lock prevents
+overlapping managed preparations; it does not reserve the GPU against unrelated
+applications. Failure or timeout removes only the operation's temporary
+preparation containers and retains logs/staging for diagnosis.
+
+Offline runs require the matching images and complete packages already cached;
+no Git fetch, image build, or new capture is performed. Preparation dry runs show deferred architecture/address discovery and the
+planned rank commands without building images or preparing models. Sparkrun's
+`run --dry-run` planner can still probe host availability and cluster capacity. Declarative env templates are currently rejected
+by this execution strategy; ordinary recipe/cluster environment values work.
+
+## Manually prepare a serving image and package
+
+Build the serving-only image from the upstream Flare checkout using the plugin's
+bundled Dockerfile and a source context containing its native crates and assets:
+
+```sh
+build_context=$(mktemp -d)
+git -C /home/drew/oss/inference/hyperflare-local-inference archive 45e1c1ad | tar -x -C "$build_context"
+cp src/sparkrun_flare/Serve.Dockerfile "$build_context/Dockerfile"
+git -C "$build_context" apply "$PWD/src/sparkrun_flare/rank-local.patch"
+cp src/sparkrun_flare/core.rs "$build_context/flare-cli/src/sparkrun_core.rs"
+cat >> "$build_context/flare-cli/Cargo.toml" <<'TOML'
+
+[[bin]]
+name = "sparkrun-flare-core"
+path = "src/sparkrun_core.rs"
+TOML
+printf '.git\n.venv\n**/target\n**/__pycache__\n' > "$build_context/.dockerignore"
+docker build --network host -t flare:local "$build_context"
+rm -rf "$build_context"
+docker run --rm flare:local --version
+```
+
+Use an image already present on the selected host, or publish it to your own
+registry and set `container:` to that reference, preferably pinned by digest.
+For a custom source build, build on the serving CPU architecture:
+ARM64 for DGX Spark, AMD64 for an appropriate workstation.
+
+Prepare a package with the command below, or obtain a compatible prepared
+package. See upstream
+[model preparation](https://github.com/NVIDIA/hyperflare-inference/blob/45e1c1ad684fa35216e4d29fdf55e9775e3fba3b/docs/model-preparation.md).
+DGX Spark requires **SM121**, while an SM120 workstation package is different.
+The Flare loader checks package architecture, topology, capacities, and trust.
+
+Place the complete package on the serving host:
+
+```text
+/srv/flare/packages/example/
+  model.safetensors
+  ...all companion payload files, with their original names...
+/srv/flare/trust/
+  publisher.json
+  trust.toml
+```
+
+Include `flare: {}` in an already-prepared package recipe to select the plugin's
+activation strategy without running Ignition. Flare verifies the package at load.
+
+`model:` names the **directory**; `package_filename:` names the primary file
+relative to that directory. This ensures the whole package is mounted, including
+companions. Keep symlink targets reachable inside the container as well; for a
+Hub cache snapshot, mount the relevant cache root through
+`executor_config.volumes` or stage a self-contained copy. Ordinary `sparkrun run`
+uses a package present on every selected host. Recipe preparation hooks or the
+explicit preparation command create and distribute a self-contained export.
+
+Approve the package publisher using Flare's own trust workflow before launching.
+Mount its public publisher profile and approved trust store read-only, as in the
+example. Sparkrun's recipe trust and Flare's execution trust are separate.
+For externally prepared packages, publisher approval remains explicit. Serving
+containers never receive private signing keys.
+
+## Explicit Ignition preparation
+
+This workflow requires the cache-export CLI used by the pinned source revision. Older Ignition releases with `export --output` are not
+supported by this preparation adapter.
+
+Install matching upstream core libraries, the official `hyperflare-recipes`
+package (which supplies `ignition`), and Flare binaries on every preparation host.
+The core-only `ignition-core` command has no model recipe catalog. The serving
+image contains neither Ignition nor its compiler stack; preparation runs in the host's configured environment. The controller
+needs only this plugin and Sparkrun. Hosts need Linux, Python 3.12+, GNU tar,
+`nvidia-smi`, and the upstream CUDA/toolchain dependencies.
+
+Edit [examples/ignition.yaml](examples/ignition.yaml) for one host, or
+[examples/multi-node.yaml](examples/multi-node.yaml) for two Sparks. `model:` is
+the new **output directory**. `ignition.model:` selects the upstream source model
+recipe/checkpoint. The executable and config paths are host paths and must exist
+on every host. Preparation also reads `publisher_keys` and `trust_store` directly
+on each host, so use identical host/container paths as in the examples.
+
+```sh
+sparkrun flare prepare examples/ignition.yaml --hosts spark-host --dry-run
+sparkrun flare prepare examples/ignition.yaml --hosts spark-host
+
+sparkrun flare prepare examples/multi-node.yaml --hosts spark-a,spark-b \
+  --rendezvous 192.168.100.10:29630 --dry-run
+sparkrun flare prepare examples/multi-node.yaml --hosts spark-a,spark-b \
+  --rendezvous 192.168.100.10:29630
+```
+
+`--cluster NAME` uses a named cluster's hosts, transport and SSH settings;
+`--hosts` can narrow that list. Preparation uses the supplied order as rank order,
+requires exactly `tensor_parallel` distinct hosts, and selects GPU 0 on each.
+The rendezvous address must belong to the first host and be reachable from all
+peers. `--json --dry-run` emits a machine-readable plan without contacting hosts.
+
+For multi-host preparation, pre-provision the same random checkpoint token
+(at least 32 bytes, mode 600) on every host. Configure its path under
+`[preparation].checkpoint_token_file` in Flare's TOML config, or use the upstream
+default `~/.config/flare/agent.token`. The plugin compares fingerprints without
+copying tokens. Rank zero must already have the source checkpoint in Ignition's
+configured cache. Additional dynamic coordination ports must be reachable, as
+specified in upstream's
+[multi-host preparation guide](https://github.com/NVIDIA/hyperflare-inference/blob/45e1c1ad684fa35216e4d29fdf55e9775e3fba3b/docs/multi-host.md#prepare-the-core).
+Configure unattended signing and public publisher profiles before running;
+interactive production-key passphrase prompts cannot be answered by this command.
+
+The command checks for idle GPUs, runs `ignition export` and concurrent
+`ignition join` peers, then stages the exact immutable cache entry reported by
+export. Export no longer accepts `--output`. The plugin hardlinks the entry into
+its staging directory on the same filesystem, or copies it across filesystems.
+Signed bytes and relative companion paths are preserved. It verifies every rank
+with `flare inspect`, relays
+the complete package to peers through the controller, compares SHA-256 file
+manifests, and publishes it without overwriting existing directories. It copies
+all ranks to each host; rank-specific storage optimization is not implemented.
+Transfers stream with bounded controller memory, but hashing and full copies
+add disk I/O. Preparation outputs must contain regular files or hard links;
+external symlinks are rejected.
+
+The default overall timeout is two hours (`--timeout SECONDS`). Failure, timeout,
+or Ctrl-C cancels the command's owned processes. Logs and partial files remain
+under a sibling `.NAME.sparkrun-ID/` directory, with `prepare.log` on each host and `export.stdout` on the head.
+An interrupted final publication can leave valid completed outputs on some
+hosts; the command reports each publication and never deletes or overwrites
+those outputs. Inspect retained state before retrying with a new output path.
+
+This command is an explicit GPU operation, separate from `sparkrun build` and
+`run`. It never evicts a serving workload. Keep the hosts idle for the operation;
+the idle check is not a scheduler reservation against other controllers. Ignition
+owns compilation/cache reuse and signed package construction. Preparation
+settings support `model`, `executable`, `flare_executable`, `config`,
+`max_concurrency`, `compile_workers`, `prefill_chunk_size`, `image_concurrency`,
+`no_compile`, `no_mtp`, and `language_model_only`. Unknown keys are rejected.
+
+## Launch
+
+Edit the paths, image, and served name in [examples/prepared.yaml](examples/prepared.yaml),
+then run:
+
+```sh
+sparkrun recipe validate examples/prepared.yaml
+sparkrun run examples/prepared.yaml --hosts spark-host --dry-run
+sparkrun run examples/prepared.yaml --hosts spark-host --trust
+```
+
+Here `--trust` authorizes the reviewed recipe's host-path mounts. The package
+and trust paths refer to the serving host, including when the controller is a
+different machine. The usual Sparkrun workload status, logs, readiness, and stop
+operations apply. Readiness uses `/health` and a streaming Chat Completions probe.
+
+The runtime clears the upstream executable ENTRYPOINT so Sparkrun can manage
+the container, allows locked memory, and executes `flare run` with explicit
+arguments. The plugin's `flare-docker` executor inherits Docker launch behavior and its
+io_uring seccomp profile.
+Overriding the executor's security policy may require enabling io_uring for
+disk-backed tables or prefix caches.
+
+For multi-host serving:
+
+```sh
+sparkrun run examples/multi-node.yaml --hosts spark-a,spark-b --dry-run
+sparkrun run examples/multi-node.yaml --hosts spark-a,spark-b --trust --init-port 29800
+```
+
+Use a **multi-host** package matching the selected TP count; a single-host
+multi-GPU package cannot be split across hosts. The native launcher starts
+rank zero and peers directly, without Orbit agents. Only rank zero exposes HTTP.
+The example exposes `/dev/infiniband`, uses host networking, and allows locked
+memory. Configure compatible drivers, active RoCEv2 ports and reachable IPv4
+GIDs on the hosts. Flare uses its native RoCE transport, not Sparkrun's NCCL
+settings. Serving peers retry rendezvous themselves; the plugin avoids an empty
+TCP probe against the rank-handshake port.
+
+## Graceful shutdown
+
+Use the normal Sparkrun stop, replacement, and bulk-stop operations. The runtime
+requires `flare-docker`; a recipe or cluster pin to another executor must be
+updated. Plugin containers have an `_flare` suffix so stock Docker discovery
+cannot claim them and bypass their lifecycle. Status, logs and teardown still
+use the normal Sparkrun workload ID.
+
+The executor validates ownership and the tracked serving PID's start time and
+executable. It waits for Flare to install its SIGTERM handler, signals rank zero,
+and waits for peers to exit through Flare's coordinated drain. It then removes
+the inert container supervisor. A peer is never independently signalled.
+
+This coordinates GPU/RoCE cleanup. The pinned upstream server cancels active
+requests during shutdown, so an in-flight stream may end without a final SSE
+`[DONE]`; stop does not promise to finish every generation.
+
+The drain budget is 20 seconds, within core's 30-second cleanup timeout. A live
+process, unready signal handler, uncertain process identity, unavailable daemon,
+or failed removal produces a failed teardown; live Flare processes are not
+force-killed. Retry stop after an incomplete drain. A peer left behind after a
+head crash may require operator recovery. Hosts need `python3` for teardown;
+the serving image only needs the existing Bash utilities. Workloads launched by
+the earlier adapter retain their old Docker names/executor and should be stopped
+before switching to this lifecycle.
+
+## Configuration
+
+Settings belong in the recipe's `defaults:` or normal `-o key=value` overrides.
+
+| Setting | Flare behavior |
+| --- | --- |
+| `tensor_parallel` | Number of hosts/ranks (1–16); one GPU per host |
+| `roce_ring`, `roce_chain` | Mutually exclusive experimental multi-host topologies; also passed to preparation |
+| `roce_switch_only` | Restrict serving traffic to subnets shared by every rank |
+| `package_filename` | Relative primary filename; defaults to `model.safetensors` |
+| `host`, `port` | Default to `0.0.0.0`, `8000` |
+| `served_model_name` | Optional public alias; HF recipes default to the full `model` repository ID |
+| `max_num_seqs` | `--max-concurrency`; must fit prepared capacity |
+| `memory_limit` | Flare limit, e.g. `30G`, `-4G`, `0.8` |
+| `gpu_memory_utilization` | Alternative fraction for `--memory-limit`; conflicts with `memory_limit` |
+| `pool_vram_memory`, `pool_ram_memory` | Runtime device/pinned-host pool limits, e.g. `12G`, `-8G`, `0.2`, or `0` |
+| `kv_cache_limit` | `memory`, `context`, or `concurrency` |
+| `trust_store`, `publisher_keys` | Paths inside the workload; publishers accept one path or a list |
+| `api_key_file` | Mounted serving API-key file |
+| `dangerously_approve_key`, `dangerously_accept_publisher` | Explicit first-use signing-key fingerprint and publisher/license acceptance |
+| `scheduler_policy` | `balanced` or `throughput` |
+| `scheduler_terminal_value`, `scheduler_terminal_age_price` | Nonnegative scheduler coefficients on rank zero |
+| `scheduler_checkpoint_extra_work_fraction` | Rank-zero checkpoint work allowance, between zero and one |
+| `no_advertise`, `bypass_performance_check` | Rank-zero mDNS and host-check controls |
+| `mtp_draft_tokens` | Select a prepared speculation depth, including zero |
+| `mtp_adaptive_verification`, `no_mtp_adaptive_verification` | Mutually exclusive booleans |
+| `mtp_verification_token_budget`, `mtp_max_verification_token_budget` | Mutually exclusive positive prepared verification-row limits |
+| `mtp_adaptive_verification_alpha` | Positive prefix-survival exponent |
+| `lossless_kv_compression` | `cpu`, `gpu`, or `off` |
+| `prefix_cache_memory`, `prefix_cache_disk`, `prefix_cache_disk_limit` | Explicit prefix cache storage/budgets |
+| `prefix_cache_drain_on_shutdown`, `prefix_cache_max_age` | Shutdown drain (`on`, `off`, or duration) and record expiry (`off` or duration) |
+| `prefix_cache_pool`, `prefix_cache_pool_ca` | Shared Selene endpoint and optional TLS CA file; CA requires an endpoint |
+| `embedding_table_storage`, `embedding_table_cache_size`, `embedding_table_resident_scales` | Prepared auxiliary table storage |
+| `no_embedding_table_resident_scales`, `no_embedding_table_prefetch` | Disable resident scales or row-cache prefetch; resident-scale flags conflict |
+| `embedding_table_workers` | Disk workers per table: `1`, `2`, `4`, or `8` |
+| `verify_weights` | Boolean enabling Flare's stored-weight verification |
+
+Disk cache paths need writable mounts. Mount API-key files separately; the
+plugin does not read a remote key back onto the controller or automatically
+configure proxy/readiness authentication from `api_key_file`. Configure client
+credentials explicitly when using authenticated serving.
+
+The adapter advertises Chat Completions, Responses, and Anthropic Messages.
+Responses is stateless: supply the complete conversation; stored responses and
+`previous_response_id` are unsupported upstream.
+
+## Scope and validation
+
+The bundled serving Dockerfile includes upstream's native build inputs and the
+rank-local bootstrap extension. The preparation image adds the managed toolchain.
+Orbit management and single-host multi-GPU packages are outside this adapter. PP/DP/EP/CP values other than
+one are rejected. Select a serving GPU through the executor; Flare receives visible
+GPU `0`. `max_model_len`, `kv_cache_dtype`, and weight `dtype` cannot change a
+prepared package and are rejected. Custom `command:` templates are unsupported.
+
+Flare checks that a pre-placed package is accessible and verifies
+signatures, architecture, topology and capacities when loading it. Ordinary
+`run` without `flare.prepare` does not inspect a pre-existing package's complete
+signed inventory before replacement. Recipe preparation verifies new and reused
+outputs before the shared launcher starts.
+Publisher verification is distinct from execution trust. Managed HF exports
+receive trust only for their own locally generated signer; external publishers
+require explicit approval.
+
+The plugin uses a develop-next compatibility bridge for Docker subclassing,
+status parsing, host/network discovery, image staging, and executor resolution,
+in addition to the public recipe/execution APIs.
+Tests exercise real plugin discovery, CLI dry runs, native rank generation,
+core status/bulk-stop dispatch, real subprocess signals, preparation cancellation,
+package transfer/integrity, managed credentials/trust, and atomic non-overwriting
+publication. The [initial live validation](docs/live-validation.md) records real
+image builds, distributed GPU capture, signed package transfer, cached startup,
+and the upstream graph-import failure. The [backport report](docs/backport-validation.md)
+records an earlier pin and its temporary fixes. The
+[November validation](docs/upstream-validation.md) covers its stated upstream pins
+and plugin builds. Those image and GPU results do not qualify the `45e1c1ad` core
+and `97c88117` recipes combination, or later main revisions. Model preparation, GPU serving, accuracy,
+tool calls, and performance require separate validation on the target hardware.
+
+## Development
+
+Development targets Sparkrun's `develop-next` branch. The package declares
+`sparkrun>=0.4.3,<0.5`; development and integration checks should use the branch
+until its plugin contracts are released. Flare CLI behavior was checked against
+core commit `cfb72093` (compile check of the CLI, rank-local patch, and metadata
+helper) and official recipes commit `97c88117`.
+
+Preparation uses the resolved core commit and the pinned model-recipe source. Serving images additionally include
+the rank-local bootstrap extension and CPU signed-metadata planner described above. Both images use bundled Dockerfiles with the required native crates
+and license notices. Official model recipes and the `ignition` entry point come
+from [hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes);
+the core repository provides the recipe-free preparation library. Ignition applies
+its own process-local Torch/Triton fixes when preparation starts; it no longer modifies installed
+dependency files. Preparation runs as the host user. See [upstream validation](docs/upstream-validation.md) for checks and
+limitations. The [backport report](docs/backport-validation.md) is historical.
+
+The development environment workflow is based on
+[OCI Relay](https://github.com/spark-arena/oci-relay).
+Requires Bash, Git, uv, and Python 3.12 (uv can provision Python).
+
+```sh
+source dev.sh init
+pytest
+ruff check .
+ruff format --check .
+```
+
+`source dev.sh` is equivalent. The script creates this repository's `.venv`,
+clones/refreshes `develop-next` into `.dev/sparkrun`, installs both projects
+editable, and verifies that the installed plugin registers the `flare` runtime.
+It uses a private config under `.dev/config`, preserving existing cluster,
+recipe, and registry definitions on first setup. It does not modify your normal
+Sparkrun config. `deactivate` restores the previous shell environment.
+
+To use an existing checkout:
+
+```sh
+export SPARKRUN_CHECKOUT=/home/drew/scitrera-dgx-spark-commander/oss-sparkrun
+source dev.sh init
+```
+
+An explicit checkout is used as-is; the helper does not switch, pull, or reset
+it. Without that override, set `SPARKRUN_BRANCH` to select another branch.
+The managed checkout refuses to refresh over local changes.
+
+The wheel provides a `sparkrun.plugins` entry point. For an existing compatible
+Python environment, install with `uv pip install -e .` and enable with
+`sparkrun plugins enable flare`. `plugin.toml` also supplies the managed-plugin
+manifest for installation from a published Git revision.
+
+## License and attribution
+
+Copyright 2026 Spark Arena contributors. Licensed under the
+[Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for OCI Relay and
+NVIDIA Hyperflare attribution; third-party material retains its original
+copyrights and license notices.
