@@ -14,7 +14,7 @@ capacities.
 ## Install the plugin
 
 Install the plugin into an existing compatible Sparkrun environment
-(`sparkrun>=0.4.3,<0.5`, Python 3.12 or newer):
+(`sparkrun>=0.4.4,<0.5`, Python 3.12 or newer):
 
 ```sh
 sparkrun plugins add https://github.com/spark-arena/sparkrun-flare --enable
@@ -22,7 +22,7 @@ sparkrun plugins list --check
 sparkrun flare --help
 ```
 
-Review and accept Sparkrun's source-trust prompt. Core 0.4.3 or newer is required
+Review and accept Sparkrun's source-trust prompt. Core 0.4.4 or newer is required
 for the plugin's structured feedback API integration.
 
 Update an installed copy with:
@@ -704,7 +704,7 @@ and performance require separate validation on the target hardware.
 ## Development
 
 Development targets Sparkrun's `develop-next` branch. The package declares
-`sparkrun>=0.4.3,<0.5`; development and integration checks should use the branch
+`sparkrun>=0.4.4,<0.5`; development and integration checks should use the branch
 until its plugin contracts are released. Multi-host published-core serving
 requires upstream `--prestaged`; the official recipe source remains pinned to
 commit `97c88117`.
@@ -759,3 +759,19 @@ Copyright 2026 Spark Arena contributors. Licensed under the
 [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for OCI Relay and
 NVIDIA Hyperflare attribution; third-party material retains its original
 copyrights and license notices.
+
+## Runtime metrics and publisher confirmation
+
+Requires the Sparkrun 0.4.4 alpha checkout containing the public metrics API.
+`sparkrun metrics WORKLOAD_ID --watch` reads
+Flare's rank-zero JSON counters and gauges through the public runtime metrics
+API. TP service totals are collected once. Host resource monitoring and native
+rank logs remain available separately. Flare's accepted drafts per round and
+planned depth are ratios, not percentages.
+
+Publisher consent uses `ConfirmationRequest` / `ConfirmationResponse` through
+Sparkrun's public API. The CLI renders a terminal prompt; daemon jobs expose the
+same disclosure in their pending input event. Python and UI clients can use
+`confirmation_scope` with a callback or `ConfirmationBroker`. No handler means no
+approval. General recipe `--trust` does not approve a model publisher, and an
+explicit refusal or cancelled request never persists its key.

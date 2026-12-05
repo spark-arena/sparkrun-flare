@@ -2,5 +2,5 @@ schema = 1
 name = "flare"
 module = "sparkrun_flare"
 repository = "https://github.com/spark-arena/sparkrun-flare.git"
-sparkrun = ">=0.4.3,<0.5"
+sparkrun = ">=0.4.4,<0.5"
 source = "src/sparkrun_flare"

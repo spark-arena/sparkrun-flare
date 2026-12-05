@@ -134,6 +134,19 @@ class FlareRuntime(RuntimePlugin):
     readiness_styles = ("openai-chat-stream-v1",)
     readiness_health_path = "/health"
 
+    def runtime_metrics_spec(self, context):
+        from sparkrun.plugins import RuntimeMetricRatio, RuntimeMetricsSpec
+        from .metrics import decode_metrics
+
+        return RuntimeMetricsSpec(
+            "/metrics?format=json",
+            decode_metrics,
+            (
+                RuntimeMetricRatio("flare.accepted_drafts_per_round", "accepted_drafts_total", "draft_rounds_total", "drafts/round"),
+                RuntimeMetricRatio("flare.planned_draft_depth", "verification_drafts_total", "verification_rounds_total", "drafts/round"),
+            ),
+        )
+
     def default_executor(self):
         return "flare-docker"
 

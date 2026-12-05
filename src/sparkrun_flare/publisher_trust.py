@@ -3,17 +3,12 @@
 import hashlib
 import json
 from pathlib import Path
-import sys
 
 
 def trust_path(context):
     from sparkrun.core.config import get_config_root
 
     return get_config_root(getattr(context.sctx, "variables", None)) / "flare" / "publishers.json"
-
-
-def interactive():
-    return sys.stdin.isatty()
 
 
 def _read(path):
@@ -47,26 +42,32 @@ def authorize(context, options, plan, *, explicit=False):
                     raise ValueError("stored Flare publisher key does not match its fingerprint")
                 return
         if not explicit:
-            if not interactive():
-                raise RuntimeError(
-                    "publisher trust requires an interactive confirmation; for unattended use pass "
-                    "-o dangerously_approve_key=" + fingerprint + " -o dangerously_accept_publisher=" + namespace
-                )
-            import click
+            from sparkrun.plugins import ConfirmationRequest, request_confirmation
 
-            click.echo("Flare model publisher", err=True)
-            click.echo("Publisher: " + publisher["name"] + " (" + namespace + ")", err=True)
-            click.echo("Fingerprint (SHA-256): " + fingerprint, err=True)
-            click.echo("Model: " + context.plan.recipe.model, err=True)
-            if plan.get("official_source"):
-                click.echo("Signed source: " + plan["official_source"], err=True)
             license = plan.get("license") or {}
-            if license.get("name"):
-                click.echo("License: " + license["name"], err=True)
-            if license.get("link"):
-                click.echo("License terms: " + license["link"], err=True)
-            click.echo("Acceptance trusts future Flare cores signed by this publisher and fingerprint.", err=True)
-            if not click.confirm("Trust this publisher and fingerprint and accept the model's license terms?", default=False, err=True):
+            details = [
+                ("Publisher", publisher["name"] + " (" + namespace + ")"),
+                ("Fingerprint (SHA-256)", fingerprint),
+                ("Model", context.plan.recipe.model),
+            ]
+            for label, value in (
+                ("Signed source", plan.get("official_source")),
+                ("License", license.get("name")),
+                ("License terms", license.get("link")),
+            ):
+                if value:
+                    details.append((label, value))
+            details.append(("Trust scope", "Future Flare cores signed by this publisher and fingerprint"))
+            request = ConfirmationRequest(
+                source="flare",
+                kind="publisher_trust",
+                title="Flare model publisher",
+                message="Trust this publisher and fingerprint and accept the model's license terms?",
+                details=tuple(details),
+                default=False,
+            )
+            response = request_confirmation(request, sctx=context.sctx)
+            if not response.accepted:
                 raise RuntimeError("Flare publisher trust declined; model payloads were not downloaded")
         store["publishers"].append(
             {"namespace": namespace, "fingerprint": fingerprint, "name": publisher["name"], "public_key": publisher["public_key"]}

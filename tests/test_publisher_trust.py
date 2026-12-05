@@ -1,14 +1,13 @@
-"""Interactive publisher consent and persistent controller trust."""
+"""Publisher consent through public request/response callbacks without a terminal."""
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from types import SimpleNamespace
 
-import click
-from click.testing import CliRunner
 import pytest
 
+from sparkrun.api import ConfirmationRequired, ConfirmationResponse, confirmation_scope
 from sparkrun_flare import publisher_trust
 from test_download import PROFILE, FINGERPRINT, DOWNLOAD
 
@@ -17,7 +16,9 @@ from test_download import PROFILE, FINGERPRINT, DOWNLOAD
 def trust_fixture(tmp_path, monkeypatch):
     path = tmp_path / "config/flare/publishers.json"
     monkeypatch.setattr(publisher_trust, "trust_path", lambda context: path)
-    context = SimpleNamespace(sctx=None, plan=SimpleNamespace(recipe=SimpleNamespace(model="org/core")))
+    context = SimpleNamespace(
+        sctx=SimpleNamespace(operation=None, confirmation_handler=None), plan=SimpleNamespace(recipe=SimpleNamespace(model="org/core"))
+    )
     plan = {
         "publisher": PROFILE[0],
         "official_source": "https://huggingface.co/org/core",
@@ -26,77 +27,76 @@ def trust_fixture(tmp_path, monkeypatch):
     return path, context, plan
 
 
-def invoke(context, plan, *, options=DOWNLOAD, explicit=False, answer="y\n"):
-    @click.command()
-    def command():
-        publisher_trust.authorize(context, options, plan, explicit=explicit)
-
-    return CliRunner().invoke(command, input=answer)
-
-
-def test_yes_prompts_with_verified_identity_and_persists_key(trust_fixture, monkeypatch):
+def test_api_approval_discloses_verified_identity_and_remembers_key(trust_fixture):
     path, context, plan = trust_fixture
-    monkeypatch.setattr(publisher_trust, "interactive", lambda: True)
-    result = invoke(context, plan)
-    assert result.exit_code == 0, result.output
-    for detail in ("Fixture", "example", FINGERPRINT, "Apache-2.0", "https://example.org/license", "[y/N]"):
-        assert detail in result.output
-    stored = json.loads(path.read_text())
-    assert stored["publishers"] == [{"name": "Fixture", "namespace": "example", "fingerprint": FINGERPRINT, "public_key": list(range(32))}]
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return ConfirmationResponse(request.request_id, True)
+
+    with confirmation_scope(handler, sctx=context.sctx):
+        publisher_trust.authorize(context, DOWNLOAD, plan)
+        publisher_trust.authorize(context, DOWNLOAD, plan)
+    assert len(requests) == 1
+    request = requests[0]
+    assert request.source == "flare" and request.kind == "publisher_trust" and request.default is False
+    text = str(request.details)
+    for detail in ("Fixture", "example", FINGERPRINT, "Apache-2.0", "https://example.org/license", "org/core"):
+        assert detail in text
+    assert len(json.loads(path.read_text())["publishers"]) == 1
     assert not path.stat().st_mode & 0o077
-    monkeypatch.setattr(publisher_trust, "interactive", lambda: pytest.fail("remembered key must not prompt"))
-    assert invoke(context, plan).exit_code == 0
+    publisher_trust.authorize(context, DOWNLOAD, plan)  # remembered consent needs no handler
+
+
+def test_missing_handler_and_general_recipe_trust_do_not_approve(trust_fixture):
+    path, context, plan = trust_fixture
+    context.options = SimpleNamespace(yes=True, trust=True)
+    with pytest.raises(ConfirmationRequired):
+        publisher_trust.authorize(context, DOWNLOAD, plan)
+    assert not path.exists()
+    publisher_trust.authorize(context, DOWNLOAD, plan, explicit=True)
     assert len(json.loads(path.read_text())["publishers"]) == 1
 
 
-@pytest.mark.parametrize("answer", ["n\n", "\n", ""])
-def test_decline_blank_or_eof_does_not_trust_publisher(trust_fixture, monkeypatch, answer):
+@pytest.mark.parametrize("answer", [False, "mismatch", "timeout", "cancel"])
+def test_refusal_or_invalid_response_never_persists(trust_fixture, answer):
     path, context, plan = trust_fixture
-    monkeypatch.setattr(publisher_trust, "interactive", lambda: True)
-    result = invoke(context, plan, answer=answer)
-    assert result.exit_code != 0
-    assert not path.exists()
 
+    def handler(request):
+        if answer == "timeout":
+            raise TimeoutError("expired")
+        if answer == "cancel":
+            raise InterruptedError("cancelled")
+        return ConfirmationResponse("wrong" if answer == "mismatch" else request.request_id, False)
 
-def test_noninteractive_requires_explicit_consent(trust_fixture, monkeypatch):
-    path, context, plan = trust_fixture
-    monkeypatch.setattr(publisher_trust, "interactive", lambda: False)
-    result = invoke(context, plan)
-    assert isinstance(result.exception, RuntimeError)
-    assert "dangerously_approve_key" in str(result.exception)
+    with confirmation_scope(handler, sctx=context.sctx), pytest.raises((RuntimeError, ValueError, TimeoutError, InterruptedError)):
+        publisher_trust.authorize(context, DOWNLOAD, plan)
     assert not path.exists()
-    context.options = SimpleNamespace(yes=True, trust=True)
-    assert invoke(context, plan).exit_code != 0
-    result = invoke(context, plan, explicit=True)
-    assert result.exit_code == 0
-    assert path.exists()
-    assert invoke(context, plan).exit_code == 0
 
 
 @pytest.mark.parametrize("change", ["key", "namespace"])
-def test_different_fingerprint_or_namespace_prompts_again(trust_fixture, monkeypatch, change):
+def test_new_fingerprint_or_namespace_requires_new_consent(trust_fixture, change):
     path, context, plan = trust_fixture
     publisher_trust.authorize(context, DOWNLOAD, plan, explicit=True)
-    publisher = dict(plan["publisher"])
-    options = dict(DOWNLOAD)
+    publisher, options = dict(plan["publisher"]), dict(DOWNLOAD)
     if change == "key":
         publisher["public_key"] = list(range(1, 33))
         options["publisher_fingerprint"] = hashlib.sha256(bytes(publisher["public_key"])).hexdigest()
     else:
         publisher["namespace"] = "another"
         options["publisher_namespace"] = "another"
-    monkeypatch.setattr(publisher_trust, "interactive", lambda: True)
-    assert invoke(context, {**plan, "publisher": publisher}, options=options, answer="n\n").exit_code != 0
-    assert len(json.loads(path.read_text())["publishers"]) == 1
-    assert invoke(context, {**plan, "publisher": publisher}, options=options).exit_code == 0
+    with pytest.raises(ConfirmationRequired):
+        publisher_trust.authorize(context, options, {**plan, "publisher": publisher})
+    with confirmation_scope(lambda r: ConfirmationResponse(r.request_id, True)):
+        publisher_trust.authorize(context, options, {**plan, "publisher": publisher})
     assert len(json.loads(path.read_text())["publishers"]) == 2
 
 
-def test_authentication_mismatch_never_prompts_or_persists(trust_fixture, monkeypatch):
+def test_authentication_mismatch_never_requests_consent(trust_fixture):
     path, context, plan = trust_fixture
-    monkeypatch.setattr(publisher_trust, "interactive", lambda: pytest.fail("unverified key must not prompt"))
     bad = {**plan, "publisher": {**PROFILE[0], "public_key": [0] * 32}}
-    with pytest.raises(ValueError, match="authenticated publisher"):
+    with confirmation_scope(lambda r: pytest.fail("unverified key must not prompt")), pytest.raises(ValueError, match="authenticated"):
         publisher_trust.authorize(context, DOWNLOAD, bad, explicit=True)
     assert not path.exists()
 
