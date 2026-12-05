@@ -22,7 +22,6 @@ on:
       - src/sparkrun_flare/_build_host.py
       - src/sparkrun_flare/Serve.Dockerfile
       - src/sparkrun_flare/core.rs
-      - src/sparkrun_flare/rank-local.patch
 
 permissions:
   contents: read
@@ -97,7 +96,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Stage matching patched source and metadata helper
+      - name: Stage upstream source and metadata helper
         id: context
         env:
           REVISION: ${{ needs.resolve.outputs.revision }}
@@ -124,7 +123,8 @@ jobs:
           IMAGE: ${{ needs.resolve.outputs.image }}
           ARCHITECTURE: ${{ matrix.architecture }}
         run: |
-          docker run --rm "$IMAGE-$ARCHITECTURE" --help
+          docker run --rm "$IMAGE-$ARCHITECTURE" run --help > flare-run-help.txt
+          grep -F -- '--prestaged' flare-run-help.txt
           if docker run --rm --entrypoint sparkrun-flare-core "$IMAGE-$ARCHITECTURE" > helper.log 2>&1; then
             echo 'Metadata helper unexpectedly accepted missing arguments'
             exit 1

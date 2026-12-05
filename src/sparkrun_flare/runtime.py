@@ -446,7 +446,7 @@ class FlareRuntime(RuntimePlugin):
         if published:
             argv += ["--config", MOUNT + "/flare/config.toml", "--offline", "--tensor-parallel", str(world)]
             if world > 1:
-                argv.append("--sparkrun-preplaced-ranks")
+                argv.append("--prestaged")
         skip = set(skip_keys)
         if peer:
             skip.update(_HEAD_ONLY)

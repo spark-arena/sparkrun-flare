@@ -157,11 +157,18 @@ the selected files and metadata already cached. `flare.download.timeout` bounds
 the overall acquisition (default: 14,400 seconds). API tokens travel through
 private temporary host files and are removed afterward; serving needs no HF token.
 
-Published and source-built serving images include a CPU metadata planner and a focused native
-bootstrap extension for independently verified rank-local cores. A supplied
-`container:` must provide those same capabilities. The extension preserves
-native signature checks and requires all ranks to agree on the signed envelope;
-it does not change GPU execution or model computation.
+Published and source-built serving images use upstream Flare's `--prestaged`
+mode for independently verified rank-local cores. No serving-source patch is
+applied. Source pins must include [upstream PR #738](https://github.com/NVIDIA/hyperflare-inference/pull/738),
+merged at `48ac3074a7e284e8b2a8c9d075945d5ec51b0300`, or otherwise provide
+`--prestaged`. Builds check that the serving CLI exposes this flag.
+
+The images also include a separate CPU signed-metadata planner used to select
+and verify each rank's download files. A supplied `container:` must provide
+both upstream `--prestaged` support and the `sparkrun-flare-core` helper.
+Native signature checks and agreement on the signed envelope remain upstream
+responsibilities. Existing images containing the retired patch have a different
+build identity and are not selected as compatible prebuilt images.
 
 ### Memory planning for prepared cores
 
@@ -316,7 +323,7 @@ source: retry, select offline mode, or supply an explicit commit.
 The [container image workflow](.github/workflows/container-images.yml) polls
 official upstream main every 30 minutes and also runs when bundled build inputs
 change on this repository's main branch. Native ARM64 and AMD64 runners build
-the serving CLI, the rank-local bootstrap patch, and CPU metadata helper. It
+the unmodified upstream serving CLI and the separate CPU metadata helper. It
 publishes the combined manifest only after both builds and CPU startup checks
 succeed. An unchanged, complete publication skips compilation. Manual dispatch
 supports an exact upstream commit and forced rebuilding.
@@ -410,14 +417,14 @@ by this execution strategy; ordinary recipe/cluster environment values work.
 
 ## Manually prepare a serving image and package
 
-Build the serving-only image from the upstream Flare checkout using the plugin's
-bundled Dockerfile and a source context containing its native crates and assets:
+Build the serving-only image from an upstream Flare checkout containing
+`--prestaged`, using the plugin's bundled Dockerfile and a source context
+containing its native crates and assets:
 
 ```sh
 build_context=$(mktemp -d)
-git -C /home/drew/oss/inference/hyperflare-local-inference archive 45e1c1ad | tar -x -C "$build_context"
+git -C /home/drew/oss/inference/hyperflare-local-inference archive HEAD | tar -x -C "$build_context"
 cp src/sparkrun_flare/Serve.Dockerfile "$build_context/Dockerfile"
-git -C "$build_context" apply "$PWD/src/sparkrun_flare/rank-local.patch"
 cp src/sparkrun_flare/core.rs "$build_context/flare-cli/src/sparkrun_core.rs"
 cat >> "$build_context/flare-cli/Cargo.toml" <<'TOML'
 
@@ -657,8 +664,8 @@ Responses is stateless: supply the complete conversation; stored responses and
 
 ## Scope and validation
 
-The bundled serving Dockerfile includes upstream's native build inputs and the
-rank-local bootstrap extension. The preparation image adds the managed toolchain.
+The bundled serving Dockerfile builds upstream Flare without source patches
+and adds the separate CPU metadata helper. The preparation image adds the managed toolchain.
 Orbit management and single-host multi-GPU packages are outside this adapter. PP/DP/EP/CP values other than
 one are rejected. Select a serving GPU through the executor; Flare receives visible
 GPU `0`. `max_model_len`, `kv_cache_dtype`, and weight `dtype` cannot change a
@@ -684,20 +691,27 @@ image builds, distributed GPU capture, signed package transfer, cached startup,
 and the upstream graph-import failure. The [backport report](docs/backport-validation.md)
 records an earlier pin and its temporary fixes. The
 [November validation](docs/upstream-validation.md) covers its stated upstream pins
-and plugin builds. Those image and GPU results do not qualify the `45e1c1ad` core
-and `97c88117` recipes combination, or later main revisions. Model preparation, GPU serving, accuracy,
-tool calls, and performance require separate validation on the target hardware.
+and plugin builds. A serving smoke test on upstream `9ea70af6`, using the
+unpatched serving CLI and this plugin, passed on four DGX Sparks with the
+DeepSeek-V4.1-Flash-1017-FLARE published core at revision
+`83d81800620ce1ad3a6b0dbf0b091276f348726d`: concurrent buffered and streaming
+requests, directory-based `--prestaged --stage-only`, and coordinated shutdown
+with all four native ranks exiting successfully. Each host retained only its own
+rank's payloads and shared files. This qualifies that published-core serving path;
+source-checkpoint preparation, other models or revisions, accuracy, tool calls,
+and performance require separate validation on the target hardware.
 
 ## Development
 
 Development targets Sparkrun's `develop-next` branch. The package declares
 `sparkrun>=0.4.3,<0.5`; development and integration checks should use the branch
-until its plugin contracts are released. Flare CLI behavior was checked against
-core commit `cfb72093` (compile check of the CLI, rank-local patch, and metadata
-helper) and official recipes commit `97c88117`.
+until its plugin contracts are released. Multi-host published-core serving
+requires upstream `--prestaged`; the official recipe source remains pinned to
+commit `97c88117`.
 
-Preparation uses the resolved core commit and the pinned model-recipe source. Serving images additionally include
-the rank-local bootstrap extension and CPU signed-metadata planner described above. Both images use bundled Dockerfiles with the required native crates
+Preparation uses the resolved core commit and the pinned model-recipe source.
+Serving images add the CPU signed-metadata planner described above without
+patching the upstream serving code. Both images use bundled Dockerfiles with the required native crates
 and license notices. Official model recipes and the `ignition` entry point come
 from [hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes);
 the core repository provides the recipe-free preparation library. Ignition applies

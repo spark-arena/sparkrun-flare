@@ -89,7 +89,8 @@ def test_published_recipe_keeps_hf_identity_and_generates_rank_local_commands(se
     for rank in range(4):
         argv = shlex.split(runtime.generate_node_command(recipe, {}, "10.0.0.1", 4, rank))
         assert argv[3] == primary_path(recipe, rank, 4)
-        assert "--sparkrun-preplaced-ranks" in argv and "--offline" in argv
+        assert "--prestaged" in argv and "--offline" in argv
+        assert "--sparkrun-preplaced-ranks" not in argv
         assert argv[argv.index("--rank") + 1] == str(rank)
         assert argv[argv.index("--tensor-parallel") + 1] == "4"
         assert argv[argv.index("--publisher-keys") + 1].endswith(FINGERPRINT + ".json")

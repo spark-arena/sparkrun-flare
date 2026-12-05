@@ -26,6 +26,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && install -Dm755 flare-cli/target/release/sparkrun-flare-core /out/sparkrun-flare-core \
     && strip /out/flare /out/sparkrun-flare-core
 
+# Rank-local startup is provided by upstream; older serving revisions are unsupported.
+RUN /out/flare run --help | grep -F -- '--prestaged'
+
 FROM debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
 
 RUN apt-get update \

@@ -140,7 +140,7 @@ def dockerfile_contents(settings):
 def native_assets(settings):
     if settings.get("kind") == "prepare":
         return {}
-    return {name: files("sparkrun_flare").joinpath(name).read_text() for name in ("core.rs", "rank-local.patch")}
+    return {name: files("sparkrun_flare").joinpath(name).read_text() for name in ("core.rs",)}
 
 
 def build_identity(settings):

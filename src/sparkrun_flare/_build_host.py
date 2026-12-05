@@ -56,17 +56,13 @@ def prepare_context(checkout, settings):
         progress("recipes_fetch", "Fetching the pinned preparation recipes")
         checkout_source(Path(checkout) / "sparkrun-recipes", settings["recipes_git_url"], settings["recipes_git_revision"])
     if settings.get("native_assets"):
-        progress("source_patch", "Applying the rank-local runtime extension")
+        progress("source_helper", "Adding the CPU signed-metadata helper")
         assets = settings["native_assets"]
-        if set(assets) != {"core.rs", "rank-local.patch"}:
+        if set(assets) != {"core.rs"}:
             raise RuntimeError("invalid native Flare build assets")
         for name, contents in assets.items():
             if hashlib.sha256(contents.encode()).hexdigest() != settings["identity"]["native_assets"][name]:
                 raise RuntimeError("native Flare asset differs from the build identity")
-        patch = Path(checkout) / "rank-local.patch"
-        patch.write_text(assets["rank-local.patch"])
-        command(["git", "apply", "--check", str(patch)], cwd=checkout)
-        command(["git", "apply", str(patch)], cwd=checkout)
         (Path(checkout) / "flare-cli/src/sparkrun_core.rs").write_text(assets["core.rs"])
         with (Path(checkout) / "flare-cli/Cargo.toml").open("a") as manifest:
             manifest.write('\n[[bin]]\nname = "sparkrun-flare-core"\npath = "src/sparkrun_core.rs"\n')

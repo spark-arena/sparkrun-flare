@@ -347,7 +347,7 @@ def test_dockerfile_change_invalidates_only_its_image(tmp_path, monkeypatch, kin
 
     for name in ("Serve.Dockerfile", "Prepare.Dockerfile"):
         (tmp_path / name).write_text("FROM scratch\n")
-    for name in ("core.rs", "rank-local.patch"):
+    for name in ("core.rs",):
         (tmp_path / name).write_text("native build input")
     monkeypatch.setattr(builder, "files", lambda package: tmp_path)
     settings = {**parse_build({"platform": "linux/arm64"}), "kind": kind}

@@ -30,4 +30,4 @@ def published_reference(identity, repository=IMAGE_REPOSITORY):
 
 def source_assets(directory=None):
     root = Path(directory) if directory else Path(__file__).parent
-    return (root / "Serve.Dockerfile").read_text(), {name: (root / name).read_text() for name in ("core.rs", "rank-local.patch")}
+    return (root / "Serve.Dockerfile").read_text(), {name: (root / name).read_text() for name in ("core.rs",)}

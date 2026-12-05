@@ -31,7 +31,7 @@ def test_ci_and_runtime_agree_on_build_identity_and_manifest_tag(architecture):
     other = ci.plan(settings["git_revision"], "amd64" if architecture == "arm64" else "arm64", IMAGE_REPOSITORY)
     assert plan["image"] == other["image"]
     assert plan["identity"] != other["identity"]
-    changed = {**plan["identity"], "native_assets": {"core.rs": "new helper", "rank-local.patch": "new patch"}}
+    changed = {**plan["identity"], "native_assets": {"core.rs": "new helper"}}
     assert published_reference(changed) != plan["image"]
     assert published_reference({**plan["identity"], "git_revision": "b" * 40}) != plan["image"]
     assert published_reference({**plan["identity"], "kind": "prepare"}) is None
@@ -62,7 +62,7 @@ def test_ci_rejects_mutable_or_arbitrary_source_refs(reference):
 
 
 @pytest.mark.parametrize("relative", [False, True])
-def test_shared_context_stager_applies_patch_and_installs_helper_at_exact_revision(tmp_path, monkeypatch, relative):
+def test_shared_context_stager_preserves_upstream_and_installs_helper_at_exact_revision(tmp_path, monkeypatch, relative):
     source = tmp_path / "upstream"
     (source / "flare-cli/src").mkdir(parents=True)
     git(source, "init", "--initial-branch=main")
@@ -70,28 +70,30 @@ def test_shared_context_stager_applies_patch_and_installs_helper_at_exact_revisi
     (source / "flare-cli/src/main.rs").write_text("before\n")
     revision = commit(source, "pinned")
     (source / "flare-cli/src/main.rs").write_text("after\n")
-    patch = git(source, "diff") + "\n"
     commit(source, "moving head")
-    assets = {"rank-local.patch": patch, "core.rs": "// CPU metadata helper\n"}
+    assets = {"core.rs": "// CPU metadata helper\n"}
     settings = {"git_url": str(source), "git_revision": revision, "dockerfile": "FROM scratch\n", "native_assets": assets,
                 "identity": {"native_assets": {key: hashlib.sha256(value.encode()).hexdigest() for key, value in assets.items()}}}
     monkeypatch.chdir(tmp_path)
     target = Path("build-context") if relative else tmp_path / "context"
     _build_host.prepare_context(target, settings)
     assert git(target, "rev-parse", "HEAD").strip() == revision
-    assert (target / "flare-cli/src/main.rs").read_text() == "after\n"
+    assert (target / "flare-cli/src/main.rs").read_text() == "before\n"
+    assert git(target, "diff", "--", "flare-cli/src/main.rs") == ""
     assert (target / "flare-cli/src/sparkrun_core.rs").read_text() == assets["core.rs"]
     assert 'name = "sparkrun-flare-core"' in (target / "flare-cli/Cargo.toml").read_text()
     assert (target / "Dockerfile.sparkrun").read_text() == settings["dockerfile"]
     assert ".git\n" in (target / ".dockerignore").read_text()
 
 
-@pytest.mark.parametrize("fault", [None, "helper", "source", "architecture", "incomplete"])
+@pytest.mark.parametrize("fault", [None, "helper", "legacy_patch", "source", "architecture", "incomplete"])
 def test_latest_uses_verified_config_and_pins_the_index_digest(monkeypatch, fault):
     settings = parse_build({"platform": "linux/arm64"})
     identity = build_identity({**settings, "git_revision": "a" * 40})
     if fault == "helper":
         identity["native_assets"]["core.rs"] = "old helper"
+    if fault == "legacy_patch":
+        identity["native_assets"]["rank-local.patch"] = "a" * 64
     if fault == "source":
         identity["git_url"] = "https://example.com/fork.git"
     index_digest = "sha256:" + "b" * 64

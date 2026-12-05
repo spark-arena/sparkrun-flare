@@ -13,7 +13,7 @@ Official model recipes: https://github.com/local-inference-lab/hyperflare-recipe
 The native rank planner tests adapt the signed fixture in
 flare-cli/src/hub_fixtures.rs at revision 45e1c1ad684fa35216e4d29fdf55e9775e3fba3b.
 Copyright 2026 NVIDIA CORPORATION & AFFILIATES and Flare community contributors,
-under the Apache License, Version 2.0. The bundled rank-local.patch changes
-Flare's CLI bootstrap; GPU execution remains in the separately built runtime.
+under the Apache License, Version 2.0. The CPU metadata helper links upstream
+Flare libraries without modifying the serving CLI.
 This distribution does not bundle the Flare runtime, official model recipes,
 or model weights.
