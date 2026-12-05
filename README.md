@@ -130,6 +130,22 @@ Native verification runs concurrently across TP hosts. Every rank must verify
 and agree on the signed core and envelope before any rank records native trust
 acceptance; a failure cancels outstanding verification and prevents activation.
 
+For unchanged cached cores, the full native payload scan is reused from a
+host-local verification receipt under `<HF cache>/flare/private/verification`.
+Each check still authenticates the signed metadata. Reuse requires the same
+model revision, TP rank, publisher profile, signed core and envelope, selected
+file closure, and file device/inode, size, modification time, and change time.
+The full-scan receipt is independent of the container image, so updating Flare
+reuses verification of the same unchanged core. Metadata authentication uses
+the selected image on every run. New, replaced, or modified files require a full scan. Progress
+reports when native verification is reused. Receipts are written only after a
+successful scan with stable file metadata and do not grant publisher trust.
+
+This avoids rereading all weights on repeat launches; it assumes cached files
+remain unchanged and does not detect storage corruption that leaves file
+metadata unchanged. Flare still checks signatures and supporting resources at
+startup. Use `-o verify_weights=true` to hash all weights at each startup.
+
 Progress is published through Sparkrun's public `get_feedback` API, so phase
 messages and byte counters appear at default CLI verbosity and reach library or
 daemon subscribers. Image preparation reports build-lock waits, source checkout,

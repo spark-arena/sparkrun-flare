@@ -8,7 +8,9 @@ from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -273,6 +275,71 @@ def native(settings, operation, rank=None):
     return json.loads(result.stdout)
 
 
+def verification_image(settings):
+    image = settings["native"][-1]
+    result = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", image],
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    identity = result.stdout.strip()
+    if result.returncode or not re.fullmatch(r"sha256:[0-9a-f]{64}", identity):
+        raise RuntimeError("cannot resolve native verification image identity: " + result.stderr[-4096:])
+    return identity
+
+
+def verification_files(settings, plan):
+    _, _, _, directory = layout(settings)
+    result = {}
+    for name in sorted({"model.safetensors", *plan["files"]}):
+        info = (directory / relative(name)).lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("native verification requires a regular rank file: " + name)
+        result[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    return result
+
+
+def verification_receipt(path):
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 4 * 1024 * 1024:
+            return None
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def verify(settings):
+    """Reuse a full verification only while the signed selection and local files match."""
+    root, _, _, _ = layout(settings)
+    image = verification_image(settings)
+    # Pin the verifier itself, including explicitly supplied mutable image tags.
+    settings = {**settings, "native": [*settings["native"][:-1], image]}
+    path = root / "private" / "verification" / settings["key"] / f"tp{settings['world']}-rank{settings['rank']}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    progress("waiting for native verification cache lock")
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Metadata authentication remains cheap and runs even on a cache hit.
+        plan = native(settings, "plan")
+        pub = root / "publishers" / (settings["publisher_fingerprint"] + ".json")
+        context = {"format": 1, "profile_sha256": hashlib.sha256(pub.read_bytes()).hexdigest(),
+                   **{key: settings[key] for key in ("model", "revision", "world", "rank", "publisher_namespace", "publisher_fingerprint")}}
+        before = verification_files(settings, plan)
+        selection = {key: plan[key] for key in ("core_id", "envelope_sha256", "rank", "tensor_parallel")}
+        selection["files"] = sorted(set(plan["files"]))
+        receipt = {"context": context, "selection": selection, "files": before}
+        if verification_receipt(path) == receipt:
+            progress("native verify reused; signed core and rank files unchanged")
+            return plan
+        path.unlink(missing_ok=True)
+        result = native(settings, "verify")
+        if result != plan or verification_files(settings, plan) != before:
+            raise RuntimeError("rank files or signed core changed during native verification")
+        if hashlib.sha256(pub.read_bytes()).hexdigest() != context["profile_sha256"]:
+            raise RuntimeError("publisher profile changed during native verification")
+        atomic(path, json.dumps(receipt, sort_keys=True).encode())
+        progress("native verification cached for unchanged rank files")
+        return result
+
+
 def metadata(settings):
     root, _, _, _ = layout(settings)
     primary = acquire(settings, "model.safetensors")
@@ -363,7 +430,7 @@ def main():
         "setup": setup,
         "metadata": metadata,
         "download": download,
-        "verify": lambda s: native(s, "verify"),
+        "verify": verify,
         "accept": lambda s: native(s, "accept"),
         "scrub": scrub,
         "relay": relay,
