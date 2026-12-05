@@ -49,6 +49,7 @@ def checkout_source(directory, url, revision):
 
 def prepare_context(checkout, settings):
     """Stage the same immutable source and bundled assets for local builds and CI."""
+    checkout = Path(checkout).resolve()
     progress("source_fetch", "Fetching Flare source at " + settings["git_revision"])
     checkout_source(checkout, settings["git_url"], settings["git_revision"])
     if settings.get("kind") == "prepare":

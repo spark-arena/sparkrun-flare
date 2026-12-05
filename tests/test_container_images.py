@@ -61,7 +61,8 @@ def test_ci_rejects_mutable_or_arbitrary_source_refs(reference):
         ci.resolve(reference)
 
 
-def test_shared_context_stager_applies_patch_and_installs_helper_at_exact_revision(tmp_path):
+@pytest.mark.parametrize("relative", [False, True])
+def test_shared_context_stager_applies_patch_and_installs_helper_at_exact_revision(tmp_path, monkeypatch, relative):
     source = tmp_path / "upstream"
     (source / "flare-cli/src").mkdir(parents=True)
     git(source, "init", "--initial-branch=main")
@@ -74,7 +75,8 @@ def test_shared_context_stager_applies_patch_and_installs_helper_at_exact_revisi
     assets = {"rank-local.patch": patch, "core.rs": "// CPU metadata helper\n"}
     settings = {"git_url": str(source), "git_revision": revision, "dockerfile": "FROM scratch\n", "native_assets": assets,
                 "identity": {"native_assets": {key: hashlib.sha256(value.encode()).hexdigest() for key, value in assets.items()}}}
-    target = tmp_path / "context"
+    monkeypatch.chdir(tmp_path)
+    target = Path("build-context") if relative else tmp_path / "context"
     _build_host.prepare_context(target, settings)
     assert git(target, "rev-parse", "HEAD").strip() == revision
     assert (target / "flare-cli/src/main.rs").read_text() == "after\n"
