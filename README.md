@@ -63,6 +63,13 @@ defaults:
 Save the example as `inkling-2-mini-flare.yaml`. The pinned revision is the
 single-Spark `gb10` core. A model repository's `main` branch may contain only its
 model card; select a commit from the hardware branch containing the actual core.
+If `publisher.json` is absent from the pinned hardware commit (HTTP 404), the
+plugin reads that public profile from the same repository's `main` branch.
+It still requires the recipe's exact publisher namespace and fingerprint and
+verifies the pinned core's signatures before requesting approval. The validated
+profile is cached with the selected rank for repeat and offline runs. Model
+payloads always come from the pinned hardware commit.
+
 `model_revision` must be a full commit SHA. For a multi-host core, set
 `tensor_parallel`, `min_nodes`, and `max_nodes` to its prepared rank count.
 For a single-host core, use `max_nodes: 1`; `min_nodes` defaults to one.

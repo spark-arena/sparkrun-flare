@@ -142,12 +142,13 @@ def hf_server():
             pass
 
         def respond(self, body):
-            name = self.path.split("/", 5)[-1]
+            parts = self.path.split("/", 5)
+            revision, name = parts[-2:]
             events.append((self.command, name, self.headers.get("Range")))
-            if name not in files:
+            data = files.get((revision, name), files.get(name))
+            if data is None:
                 self.send_error(404)
                 return
-            data = files[name]
             digest = hashlib.sha256(data).hexdigest()
             start = int(self.headers.get("Range", "bytes=0-").removeprefix("bytes=").split("-")[0])
             self.send_response(206 if start else 200)
@@ -191,6 +192,110 @@ def settings(tmp_path, endpoint, rank=0):
     }
     host.setup(result)
     return result
+
+
+def test_metadata_prefers_pinned_profile(tmp_path, hf_server, monkeypatch):
+    endpoint, _, _ = hf_server
+    item = settings(tmp_path, endpoint)
+    original = host.request
+
+    def request(config, name, **kwargs):
+        assert config["revision"] == item["revision"], "pinned profile must not fall back to main"
+        return original(config, name, **kwargs)
+
+    monkeypatch.setattr(host, "request", request)
+    monkeypatch.setattr(host, "native", lambda config, operation, rank: {"rank": rank})
+    assert host.metadata(item) == {"plans": [{"rank": 0}, {"rank": 1}], "profile": PROFILE}
+
+
+def test_metadata_main_profile_is_pinned_and_cached_for_offline_use(tmp_path, hf_server, monkeypatch):
+    endpoint, files, _ = hf_server
+    del files["publisher.json"]
+    files[("main", "publisher.json")] = json.dumps(PROFILE).encode()
+    item = settings(tmp_path, endpoint)
+    original = host.request
+    requests = []
+
+    def request(config, name, **kwargs):
+        requests.append((config["revision"], name))
+        return original(config, name, **kwargs)
+
+    def native(config, operation, rank):
+        assert config["revision"] == item["revision"]
+        root, _, _, _ = host.layout(config)
+        assert json.loads((root / "publishers" / (FINGERPRINT + ".json")).read_text()) == PROFILE
+        assert not (root / "trust.toml").exists()
+        return {"rank": rank}
+
+    monkeypatch.setattr(host, "request", request)
+    monkeypatch.setattr(host, "native", native)
+    expected = {"plans": [{"rank": 0}, {"rank": 1}], "profile": PROFILE}
+    assert host.metadata(item) == expected
+    assert (item["revision"], "publisher.json") in requests
+    assert ("main", "publisher.json") in requests
+    assert all(revision == item["revision"] for revision, name in requests if name == "model.safetensors")
+    _, _, snapshot, _ = host.layout(item)
+    assert not (snapshot / "publisher.json").exists()
+    before = list(requests)
+    assert host.metadata({**item, "offline": True}) == expected
+    assert requests == before
+
+
+@pytest.mark.parametrize("on_main", [False, True])
+@pytest.mark.parametrize("change", [{"public_key": [0] * 32}, {"namespace": "other"}, {"development": True}])
+def test_metadata_rejects_wrong_publisher_without_native_planning(tmp_path, hf_server, monkeypatch, on_main, change):
+    endpoint, files, _ = hf_server
+    invalid = json.dumps([{**PROFILE[0], **change}]).encode()
+    if on_main:
+        del files["publisher.json"]
+        files[("main", "publisher.json")] = invalid
+    else:
+        files["publisher.json"] = invalid
+        files[("main", "publisher.json")] = json.dumps(PROFILE).encode()
+    item = settings(tmp_path, endpoint)
+    monkeypatch.setattr(host, "native", lambda *args: pytest.fail("invalid publisher cannot reach native planning"))
+    with pytest.raises(ValueError, match="publisher profile does not match"):
+        host.metadata(item)
+    root, _, _, rank = host.layout(item)
+    assert not (root / "publishers" / (FINGERPRINT + ".json")).exists()
+    if on_main:
+        assert not (rank / "publisher.json").exists()
+
+
+@pytest.mark.parametrize("code", [401, 403, 429, 500])
+def test_metadata_does_not_fall_back_on_non_404_errors(tmp_path, hf_server, monkeypatch, code):
+    from urllib.error import HTTPError
+
+    endpoint, _, _ = hf_server
+    item = settings(tmp_path, endpoint)
+    host.acquire(item, "model.safetensors")
+    requests = []
+
+    class Opener:
+        def open(self, request, timeout):
+            requests.append(request.full_url)
+            raise HTTPError(request.full_url, code, "fixture", {}, None)
+
+    monkeypatch.setattr(host, "build_opener", lambda *args: Opener())
+    monkeypatch.setattr(host, "native", lambda *args: pytest.fail("failed acquisition cannot reach native planning"))
+    with pytest.raises(host.NetworkFailure, match=f"HF HTTP {code}"):
+        host.metadata(item)
+    assert len(requests) == 1 and "/resolve/" + item["revision"] + "/publisher.json" in requests[0]
+
+
+def test_missing_core_does_not_fall_back_to_main(tmp_path, hf_server, monkeypatch):
+    endpoint, files, _ = hf_server
+    del files["model.safetensors"]
+    item = settings(tmp_path, endpoint)
+    original = host.request
+
+    def request(config, name, **kwargs):
+        assert config["revision"] == item["revision"]
+        return original(config, name, **kwargs)
+
+    monkeypatch.setattr(host, "request", request)
+    with pytest.raises(host.HubFileNotFound, match="model.safetensors"):
+        host.metadata(item)
 
 
 def test_direct_download_caches_only_rank_files_and_resumes(tmp_path, hf_server):

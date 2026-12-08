@@ -35,6 +35,10 @@ class NetworkFailure(RuntimeError):
     pass
 
 
+class HubFileNotFound(RuntimeError):
+    pass
+
+
 class Redirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         result = super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -139,6 +143,8 @@ def request(settings, name, *, method="GET", offset=0, metadata=False):
             raise
         return response
     except HTTPError as error:
+        if error.code == 404:
+            raise HubFileNotFound(f"HF HTTP 404 for {name}") from None
         if error.code in (401, 403, 408, 429) or error.code >= 500:
             raise NetworkFailure(f"HF HTTP {error.code} for {name}") from None
         raise RuntimeError(f"HF HTTP {error.code} for {name}") from None
@@ -344,8 +350,22 @@ def metadata(settings):
     root, _, _, _ = layout(settings)
     primary = acquire(settings, "model.safetensors")
     del primary
-    value = json.loads(acquire(settings, "publisher.json").read_text())
-    selected = profile(settings, value)
+    try:
+        value = json.loads(acquire(settings, "publisher.json").read_text())
+    except HubFileNotFound:
+        # Hardware branches can contain only the core; the public signing profile
+        # then lives on main. The recipe's fingerprint and namespace still pin
+        # the key, and native planning verifies the core's signatures below.
+        progress("publisher.json missing at pinned revision; checking main")
+        with request({**settings, "revision": "main"}, "publisher.json") as response:
+            value = json.load(response)
+        selected = profile(settings, value)
+        # Keep the validated profile with this rank for repeat and offline runs,
+        # without attributing main's file to the pinned Hub commit snapshot.
+        _, _, _, directory = layout(settings)
+        atomic(directory / "publisher.json", json.dumps(selected).encode())
+    else:
+        selected = profile(settings, value)
     atomic(root / "publishers" / (settings["publisher_fingerprint"] + ".json"), json.dumps(selected).encode())
     plans = [native(settings, "plan", rank) for rank in range(settings["world"])]
     return {"plans": plans, "profile": selected}
