@@ -111,8 +111,15 @@ sparkrun run inkling-2-mini-flare.yaml --hosts spark-a \
 
 Dry runs neither prompt nor save publisher trust.
 
-Each host downloads only the signed companion files its rank consumes. The
-controller first obtains the bounded primary metadata and publisher profile,
+Each host downloads only the signed companion files its rank consumes. Ranks
+download concurrently, with up to **four file transfers per rank** by default.
+Set `flare.download.max_workers` to tune this per-host limit (for example, `8`),
+or `1` for serial file downloads. Existing recipes use the parallel default
+without changes. Cache locks, resumable partial blobs, and per-file hash checks
+still apply; integrity errors cancel queued files and active transfers. Files
+that finish before a failure remain cached.
+
+The controller first obtains the bounded primary metadata and publisher profile,
 authenticates each rank's dependencies with the pinned Helios library, and
 shares that metadata. Rank zero also keeps only its own payload closure.
 If a peer cannot reach HF, missing files stream from HF through the head and

@@ -34,7 +34,7 @@ def primary_path(recipe, rank, world):
 def parse_download(value, recipe):
     if not isinstance(value, dict):
         raise ValueError("flare.download must be a mapping")
-    allowed = {"publisher_namespace", "publisher_fingerprint", "timeout"}
+    allowed = {"publisher_namespace", "publisher_fingerprint", "timeout", "max_workers"}
     if set(value) - allowed:
         raise ValueError("unknown flare.download settings: " + ", ".join(sorted(set(value) - allowed)))
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", recipe.model):
@@ -49,6 +49,7 @@ def parse_download(value, recipe):
         "publisher_namespace": namespace,
         "publisher_fingerprint": fingerprint,
         "timeout": _integer(value.get("timeout", 14400), "flare.download.timeout"),
+        "max_workers": _integer(value.get("max_workers", 4), "flare.download.max_workers"),
     }
 
 
@@ -232,7 +233,11 @@ def prepare_published(context, facts, image):
         from .publisher_trust import authorize
 
         authorize(context, options, metadata["plans"][0], explicit=approve)
-        feedback.progress("Flare: downloading signed core files for %d TP rank(s); cached files are reused" % len(hosts), stage="download")
+        feedback.progress(
+            "Flare: downloading signed core files for %d TP rank(s), up to %d files per rank; cached files are reused"
+            % (len(hosts), options["max_workers"]),
+            stage="download",
+        )
         for rank, host in enumerate(hosts):
             item = settings[host]
             item["files"] = metadata["plans"][rank]["files"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 import fcntl
 import hashlib
 from http.client import IncompleteRead
@@ -14,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -21,14 +23,16 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 MOUNT = "/opt/sparkrun-flare/hf"
 CHUNK = 4 * 1024 * 1024
+_PROGRESS_LOCK = threading.Lock()
 
 
 def progress(stage, name=None, completed=0, total=None):
-    print(
-        "SPARKRUN_FLARE_PROGRESS " + json.dumps({"stage": stage, "file": name, "bytes": completed, "total": total}),
-        file=sys.stderr,
-        flush=True,
-    )
+    with _PROGRESS_LOCK:
+        print(
+            "SPARKRUN_FLARE_PROGRESS " + json.dumps({"stage": stage, "file": name, "bytes": completed, "total": total}),
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 class NetworkFailure(RuntimeError):
@@ -162,7 +166,25 @@ def identity(settings, name):
     return {"etag": etag, "size": size}
 
 
-def verify_blob(path, info, name=None):
+def check_cancelled(cancelled):
+    if cancelled is not None and cancelled.is_set():
+        raise CancelledError("rank download cancelled")
+
+
+def lock_blob(lock, cancelled):
+    if cancelled is None:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return
+    while True:
+        check_cancelled(cancelled)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            cancelled.wait(0.1)
+
+
+def verify_blob(path, info, name=None, *, cancelled=None):
     if path.stat().st_size != info["size"]:
         raise RuntimeError("HF file length mismatch")
     digest = hashlib.sha256() if len(info["etag"]) == 64 else hashlib.sha1()
@@ -171,6 +193,7 @@ def verify_blob(path, info, name=None):
     with path.open("rb") as source:
         completed, reported = 0, 0.0
         while chunk := source.read(CHUNK):
+            check_cancelled(cancelled)
             digest.update(chunk)
             completed += len(chunk)
             if name and time.monotonic() - reported >= 5:
@@ -210,7 +233,8 @@ def cached(settings, name):
     return None
 
 
-def acquire(settings, name):
+def acquire(settings, name, *, cancelled=None):
+    check_cancelled(cancelled)
     present = cached(settings, name)
     if present:
         progress("cached", name, present.stat().st_size, present.stat().st_size)
@@ -224,7 +248,7 @@ def acquire(settings, name):
     blobs.mkdir(parents=True, exist_ok=True)
     blob = blobs / info["etag"]
     with (blobs / (info["etag"] + ".lock")).open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_blob(lock, cancelled)
         if not blob.exists():
             partial = blobs / (info["etag"] + ".incomplete")
             offset = partial.stat().st_size if partial.exists() else 0
@@ -240,6 +264,7 @@ def acquire(settings, name):
                             completed, reported = (offset if resumed else 0), 0.0
                             progress("downloading", name, completed, info["size"])
                             while chunk := response.read(CHUNK):
+                                check_cancelled(cancelled)
                                 target.write(chunk)
                                 completed += len(chunk)
                                 if time.monotonic() - reported >= 5:
@@ -247,10 +272,12 @@ def acquire(settings, name):
                                     reported = time.monotonic()
                 except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
                     raise NetworkFailure(f"HF transfer interrupted for {name}: {type(error).__name__}") from None
-            verify_blob(partial, info, name)
+            verify_blob(partial, info, name, cancelled=cancelled)
+            check_cancelled(cancelled)
             os.replace(partial, blob)
         else:
-            verify_blob(blob, info, name)
+            verify_blob(blob, info, name, cancelled=cancelled)
+    check_cancelled(cancelled)
     progress("download complete", name, info["size"], info["size"])
     return link_snapshot(settings, name, blob)
 
@@ -372,18 +399,39 @@ def metadata(settings):
 
 
 def download(settings):
-    missing = []
-    unreachable = False
-    for name in settings["files"]:
-        if unreachable and not cached(settings, name):
-            missing.append(name)
-            continue
+    names = tuple(dict.fromkeys(settings["files"]))
+    workers = settings.get("max_workers", 4)
+    if type(workers) is not int or workers < 1:
+        raise ValueError("max_workers must be an integer >= 1")
+    if not names:
+        return {"missing": []}
+    unreachable = threading.Event()
+    cancelled = threading.Event()
+
+    def fetch(name):
+        check_cancelled(cancelled)
+        if unreachable.is_set() and not cached(settings, name):
+            return False
         try:
-            acquire(settings, name)
+            acquire(settings, name, cancelled=cancelled)
         except NetworkFailure:
-            unreachable = True
-            missing.append(name)
-    return {"missing": missing}
+            unreachable.set()
+            return False
+        return True
+
+    missing = set()
+    pool = ThreadPoolExecutor(max_workers=min(workers, len(names)))
+    try:
+        pending = {pool.submit(fetch, name): name for name in names}
+        for future in as_completed(pending):
+            if not future.result():
+                missing.add(pending[future])
+    finally:
+        # Stop queued files and interrupt active transfers/hashing/lock waits on
+        # integrity errors. Partial blobs remain available for a later resume.
+        cancelled.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+    return {"missing": [name for name in names if name in missing]}
 
 
 def relay(settings):
