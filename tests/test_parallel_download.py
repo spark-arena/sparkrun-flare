@@ -157,7 +157,7 @@ def test_network_failure_skips_queued_uncached_files_but_keeps_cached_files(tmp_
     assert set(requested) == {"missing-a", "missing-b"}
 
 
-def test_integrity_failure_cancels_other_workers_without_becoming_relay_missing(monkeypatch):
+def test_integrity_failure_cancels_other_workers_without_becoming_relay_missing(tmp_path, parallel_hf, monkeypatch):
     active = threading.Event()
     stopped = threading.Event()
 
@@ -171,8 +171,11 @@ def test_integrity_failure_cancels_other_workers_without_becoming_relay_missing(
         raise CancelledError("cancelled")
 
     monkeypatch.setattr(host, "acquire", acquire)
+    item = settings(tmp_path, parallel_hf.endpoint)
+    for name in ("corrupt", "slow", "queued"):
+        parallel_hf.files[name] = b"test weights"
     with pytest.raises(RuntimeError, match="content hash mismatch"):
-        host.download({"files": ["corrupt", "slow", "queued"], "max_workers": 2})
+        host.download({**item, "files": ["corrupt", "slow", "queued"], "max_workers": 2})
     assert stopped.is_set()
 
 
@@ -240,3 +243,22 @@ def test_parallel_progress_records_remain_valid_json(capsys):
     assert len(lines) == 100
     events = [json.loads(line.removeprefix("SPARKRUN_FLARE_PROGRESS ")) for line in lines]
     assert {event["file"] for event in events} == {f"file-{n}" for n in range(100)}
+
+
+def test_rank_plan_precedes_transfers_and_cached_files_need_no_head(tmp_path, parallel_hf, monkeypatch):
+    item = settings(tmp_path, parallel_hf.endpoint)
+    host.acquire(item, "layer-0")
+    original = host.progress
+    plans = []
+
+    def progress(stage, name=None, completed=0, total=None, **fields):
+        if stage == "download_plan":
+            assert parallel_hf.gets == [("layer-0", 0)]
+            plans.append(fields["files"])
+        original(stage, name, completed, total, **fields)
+
+    monkeypatch.setattr(host, "progress", progress)
+    assert host.download({**item, "files": list(parallel_hf.files)}) == {"missing": []}
+    assert len(plans) == 1
+    assert plans[0]["layer-0"] == {"current": 16384, "total": 16384}
+    assert sum(row["total"] for row in plans[0].values()) == 8 * 16384

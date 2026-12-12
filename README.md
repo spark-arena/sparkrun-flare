@@ -160,9 +160,14 @@ remain unchanged and does not detect storage corruption that leaves file
 metadata unchanged. Flare still checks signatures and supporting resources at
 startup. Use `-o verify_weights=true` to hash all weights at each startup.
 
-Progress is published through Sparkrun's public `get_feedback` API, so phase
-messages and byte counters appear at default CLI verbosity and reach library or
-daemon subscribers. Image preparation reports build-lock waits, source checkout,
+Progress is published through Sparkrun's public `get_feedback` API. With core's
+shared CLI progress display, interactive terminals show one aggregate download
+bar per rank with throughput and ETA; redirected output receives occasional text
+updates. The host determines file sizes before downloading and includes cached
+and resumable bytes in the total. Throughput counts newly transferred bytes;
+file hashing and native verification remain separate stages. Per-file diagnostics
+are available at `-vvv`. Structured phase and byte counters still reach library
+and daemon subscribers without activating terminal rendering. Image preparation reports build-lock waits, source checkout,
 compilation, cache reuse, verification, and the build host's full log path. Silent
 work emits a heartbeat every ten seconds. Use `-vvv` for debug details, including
 the resolved build identity. Reporters are bound before worker threads start so

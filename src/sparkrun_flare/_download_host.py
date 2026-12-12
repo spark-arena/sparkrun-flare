@@ -26,10 +26,10 @@ CHUNK = 4 * 1024 * 1024
 _PROGRESS_LOCK = threading.Lock()
 
 
-def progress(stage, name=None, completed=0, total=None):
+def progress(stage, name=None, completed=0, total=None, **fields):
     with _PROGRESS_LOCK:
         print(
-            "SPARKRUN_FLARE_PROGRESS " + json.dumps({"stage": stage, "file": name, "bytes": completed, "total": total}),
+            "SPARKRUN_FLARE_PROGRESS " + json.dumps({"stage": stage, "file": name, "bytes": completed, "total": total, **fields}),
             file=sys.stderr,
             flush=True,
         )
@@ -241,7 +241,7 @@ def acquire(settings, name, *, cancelled=None):
         return present
     if settings.get("offline"):
         raise RuntimeError("offline: rank payload is not cached: " + name)
-    info = identity(settings, name)
+    info = settings.get("_identities", {}).get(name) or identity(settings, name)
     progress("waiting for cache lock", name, 0, info["size"])
     _, hub, _, _ = layout(settings)
     blobs = hub / "blobs"
@@ -272,6 +272,7 @@ def acquire(settings, name, *, cancelled=None):
                                     reported = time.monotonic()
                 except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
                     raise NetworkFailure(f"HF transfer interrupted for {name}: {type(error).__name__}") from None
+            progress("downloaded", name, info["size"], info["size"])
             verify_blob(partial, info, name, cancelled=cancelled)
             check_cancelled(cancelled)
             os.replace(partial, blob)
@@ -419,9 +420,40 @@ def download(settings):
             return False
         return True
 
+    def describe(name):
+        check_cancelled(cancelled)
+        present = cached(settings, name)
+        if present:
+            size = present.stat().st_size
+            return name, None, {"total": size, "current": size}
+        if settings.get("offline"):
+            raise RuntimeError("offline: rank payload is not cached: " + name)
+        if unreachable.is_set():
+            return name, None, {"total": None, "current": 0}
+        try:
+            info = identity(settings, name)
+        except NetworkFailure:
+            unreachable.set()
+            return name, None, {"total": None, "current": 0}
+        _, hub, _, _ = layout(settings)
+        blob = hub / "blobs" / info["etag"]
+        partial = blob.with_name(blob.name + ".incomplete")
+        try:
+            current = info["size"] if blob.exists() else partial.stat().st_size
+        except FileNotFoundError:
+            # Another operation may finish/replace its partial during planning.
+            current = 0
+        if current > info["size"]:
+            current = 0
+        return name, info, {"total": info["size"], "current": current}
+
     missing = set()
     pool = ThreadPoolExecutor(max_workers=min(workers, len(names)))
     try:
+        progress("planning download sizes")
+        descriptions = list(pool.map(describe, names))
+        settings = {**settings, "_identities": {name: info for name, info, _ in descriptions if info is not None}}
+        progress("download_plan", files={name: counters for name, _, counters in descriptions})
         pending = {pool.submit(fetch, name): name for name in names}
         for future in as_completed(pending):
             if not future.result():

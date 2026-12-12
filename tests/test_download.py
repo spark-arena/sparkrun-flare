@@ -389,8 +389,8 @@ def test_streamed_download_reports_bytes_and_preserves_json_result(tmp_path, hf_
     try:
         with caplog.at_level("INFO", logger="sparkrun_flare.download"):
             assert call(session, "localhost", "download", item, 20) == {"missing": []}
-        assert "TP2 rank 1: downloading rank-1.safetensors" in caplog.text
-        assert "checking content hash rank-1.safetensors" in caplog.text
+        assert "TP2 rank 1: downloading" in caplog.text
+        assert "verifying downloaded files" in caplog.text
         assert "100.0%" in caplog.text
         _, _, _, rank = host.layout(item)
         assert (rank / "rank-1.safetensors").read_bytes() == data["rank-1.safetensors"]
