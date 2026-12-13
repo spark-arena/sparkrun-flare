@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -36,6 +37,17 @@ def verify(row, settings, label):
         raise RuntimeError("cached image has conflicting build identity; remove its tag explicitly before retrying")
     if f"{row.get('Os')}/{row.get('Architecture')}" != settings["platform"]:
         raise RuntimeError("serving image architecture does not match flare.build.platform")
+
+
+def image_result(settings, row, message, *, pulled=None):
+    """Keep a resident registry digest, never infer one from a build label."""
+    digests = sorted(ref for ref in row.get("RepoDigests", []) if re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", ref))
+    # A successful pull by digest is also evidence when Docker omits RepoDigests.
+    if pulled and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pulled):
+        digests = [pulled]
+    preferred = settings.get("prebuilt_image")
+    reference = preferred if preferred in digests else digests[0] if digests else settings["image"]
+    return {"image": reference, "message": message, "git_revision": settings["git_revision"]}
 
 
 def checkout_source(directory, url, revision):
@@ -86,14 +98,15 @@ def build(settings):
         if row is not None:
             verify(row, settings, label)
             progress("image_cached", "Reusing the verified cached Flare image")
-            return "Reusing " + settings["image"]
+            return image_result(settings, row, "Reusing " + settings["image"])
         if settings["offline"]:
             raise RuntimeError("offline: the pinned serving image is not cached on the build host")
         prebuilt = settings.get("prebuilt_image")
         if prebuilt:
             progress("image_pull", "Pulling matching prebuilt Flare image " + prebuilt)
-            pulled = subprocess.run(["docker", "pull", "--platform", settings["platform"], prebuilt],
-                                    capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            pulled = subprocess.run(
+                ["docker", "pull", "--platform", settings["platform"], prebuilt], capture_output=True, text=True, stdin=subprocess.DEVNULL
+            )
             if pulled.returncode == 0:
                 row = inspect(prebuilt)
                 if row is None:
@@ -102,7 +115,7 @@ def build(settings):
                 verify(row, settings, label)
                 command(["docker", "image", "tag", row["Id"], settings["image"]])
                 progress("image_pulled", "Prebuilt Flare image verified and cached locally")
-                return "Pulled " + prebuilt + " as " + settings["image"]
+                return image_result(settings, row, "Pulled " + prebuilt + " as " + settings["image"], pulled=prebuilt)
             progress("image_fallback", "Matching prebuilt image is unavailable; building the pinned source locally")
         log_path = root / (key + ".log")
         with tempfile.TemporaryDirectory(prefix=key[:12] + "-", dir=root) as checkout:
@@ -161,12 +174,12 @@ def build(settings):
                 command(["docker", "image", "tag", row["Id"], settings["image"]])
             finally:
                 subprocess.run(["docker", "image", "rm", temporary_tag], capture_output=True, stdin=subprocess.DEVNULL)
-        return f"Built {settings['image']}; log: {log_path}"
+        return image_result(settings, row, f"Built {settings['image']}; log: {log_path}")
 
 
 if __name__ == "__main__":
     try:
-        print(build(json.loads(sys.argv[1])))
+        print(json.dumps(build(json.loads(sys.argv[1]))))
     except Exception as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)

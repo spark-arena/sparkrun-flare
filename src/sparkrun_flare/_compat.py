@@ -108,10 +108,31 @@ def build_session(ssh):
 
 
 def require_preparation_trust(context):
-    from sparkrun.core.launcher import resolve_recipe_trust
+    from sparkrun.core.launcher import _enforce_recipe_mount_trust, resolve_recipe_trust
+    from .builder import build_settings
+    from .download import is_published
+    from ._image import DEFAULT_GIT_URL, IMAGE_REPOSITORY, LEGACY_PUBLISHED_IMAGE_DIGESTS
+    from sparkrun.utils.images import parse_image_ref
 
-    if not context.options.dry_run and not resolve_recipe_trust(context.plan.recipe, context.options.trust, sctx=context.sctx):
-        raise ValueError("flare recipe preparation requires a trusted recipe source or --trust")
+    recipe = context.plan.recipe
+    if context.options.dry_run or resolve_recipe_trust(recipe, context.options.trust, sctx=context.sctx):
+        return
+    if is_published(recipe):
+        # Image probes run before the shared launcher's isolation check.
+        # Publisher consent must not authorize recipe-supplied host mounts.
+        _enforce_recipe_mount_trust(recipe, False)
+        # Publisher approval covers model cores, not arbitrary verifier
+        # images. Exempt only our default image path or our GHCR repository.
+        # Restoring a frozen legacy digest uses that same repository.
+        if recipe.container:
+            standard_image = (
+                recipe.container in LEGACY_PUBLISHED_IMAGE_DIGESTS or parse_image_ref(recipe.container).repository == IMAGE_REPOSITORY
+            )
+        else:
+            standard_image = build_settings(recipe)["git_url"] == DEFAULT_GIT_URL
+        if standard_image:
+            return
+    raise ValueError("flare build/preparation requires a trusted recipe source or --trust")
 
 
 def detect_platform(hosts, config=None, ssh_kwargs=None, dry_run=False):
@@ -159,6 +180,52 @@ def preparation_address(context, ssh_kwargs):
     return address
 
 
+def resolve_legacy_image_id(context, reference):
+    """Restore frozen legacy publication refs, or recover an exact cached ID."""
+    import re
+    from sparkrun.containers.distribute import _check_remote_image_identities
+    from sparkrun.containers.registry import get_image_identity
+    from ._image import IMAGE_REPOSITORY, LEGACY_PUBLISHED_IMAGE_DIGESTS
+
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", reference):
+        return reference
+    if reference in LEGACY_PUBLISHED_IMAGE_DIGESTS:
+        return IMAGE_REPOSITORY + "@" + reference
+    if context.options.dry_run:
+        return reference
+    _, ssh = scope_operation(context.plan.cluster, sctx=context.sctx, prepare=False)
+    identities = _check_remote_image_identities(
+        reference,
+        list(context.plan.host_list),
+        ssh_user=ssh.get("ssh_user"),
+        ssh_key=ssh.get("ssh_key"),
+        ssh_options=ssh.get("ssh_options"),
+    )
+    holders = list(identities.values())
+    try:
+        holders.append(get_image_identity(reference))
+    except OSError:
+        pass  # The orchestrating machine need not have Docker installed.
+    refs = sorted(
+        {
+            ref
+            for image_id, digests in holders
+            if image_id == reference
+            for ref in digests
+            if re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", ref)
+        }
+    )
+    preferred = [ref for ref in refs if ref.startswith(IMAGE_REPOSITORY + "@")]
+    if refs:
+        return (preferred or refs)[0]
+    raise ValueError(
+        "Cannot replay Flare container " + reference + ": this bare digest has no registry repository or frozen legacy mapping, "
+        "and no cached copy on the launch hosts or orchestrating machine records its registry digest. "
+        "Replace container with the original ghcr.io/spark-arena/sparkrun-flare@sha256:<manifest-digest> "
+        "from the benchmark host; the Docker image ID cannot be used as that manifest digest."
+    )
+
+
 def stage_auxiliary_image(context, reference, *, serving=False):
     import copy
     from sparkrun.core.image_preparation import prepare_images, stage_prepared_images
@@ -193,11 +260,12 @@ def stage_auxiliary_image(context, reference, *, serving=False):
 
     if serving and not context.options.dry_run:
         from sparkrun.core.launcher import _verify_image_command_passthrough
+        from sparkrun.plugins import resolve_distributed_image
 
         for host in hosts:
             _verify_image_command_passthrough(
                 recipe,
-                reference,
+                resolve_distributed_image(reference, host, ssh_kwargs=ssh),
                 [host],
                 ssh,
                 runtime=context.plan.runtime,

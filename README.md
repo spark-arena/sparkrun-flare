@@ -98,10 +98,17 @@ acceptance in that host's `<HF cache>/flare/trust.toml`; new hosts receive the
 controller's remembered approval without another prompt. Signature checks still
 run on every load.
 
-Untrusted recipe sources separately require Sparkrun's `--trust`. That flag and
-`--yes` do not accept a model publisher. For unattended first use, supply both
-exact publisher overrides explicitly; previously accepted keys also work without
-a terminal:
+Published-core `flare.download` recipes using the bundled default serving image
+or the exact `ghcr.io/spark-arena/sparkrun-flare` repository do not require general
+recipe `--trust` for their download/verification workflow. The two frozen legacy
+digests below use that same exemption. Publisher consent is still required and
+is never granted by `--trust` or `--yes`. Recipe hooks, host-path mounts, privilege
+overrides, other serving-image repositories, custom source builds, and core
+preparation retain their normal recipe-trust requirements. Pulling or building
+the bundled default serving image is part of the published-core workflow; it does
+not compile model cores.
+For unattended first use, supply both exact publisher overrides explicitly;
+previously accepted keys also work without a terminal:
 
 ```sh
 sparkrun run inkling-2-mini-flare.yaml --hosts spark-a \
@@ -366,6 +373,32 @@ The serving image excludes model weights and the Python/CUDA preparation stack.
 Managed checkpoint preparation still builds its separate, larger preparation
 image locally. Normal prepared-core recipes use the smaller published serving
 image and download model files separately into the HF cache.
+
+Published-image launches retain the actual registry manifest reference, including
+when reusing a cached image. Automatically resolved upstream commits are recorded
+as `flare_git_revision` in runtime provenance. With the matching core benchmark
+provenance fix,
+Spark Arena recipe exports use that pullable reference instead of Docker's local
+image ID. Published cores remain on the `flare.download` path; replay does not
+invoke Ignition or compile model weights.
+
+Two existing public bare-digest exports have a frozen compatibility fallback:
+
+| Bare digest | Verified publication artifact |
+| --- | --- |
+| `sha256:398666e7bc70f0c385f5592c1a321e93563f4e278e933020a3936d71dc760e7d` | Image index |
+| `sha256:ede56fd97f2abb35b0ac37ed287cc3766124462f91edc680a1572eb909c47cce` | Linux ARM64 manifest in that index |
+
+Both belong to publication `git-3f238fdde5d7d78b36ae4e4f`. For exactly these two
+values, Flare restores `ghcr.io/spark-arena/sparkrun-flare@` without querying a
+registry or requiring a cached image, including during dry runs. The allowlist
+is closed; new exports must carry the complete repository and digest. There is
+no runtime registry scan or fallback to the latest image.
+
+For other bare values, Flare can recover the registry reference from a matching
+cached image's `RepoDigests` on the launch hosts or orchestrating machine. If none
+records the reference, supply the original complete registry reference. A local
+Docker config ID cannot substitute for a registry manifest digest.
 
 Maintainers: after pushing this workflow to the default branch, run it once and
 set the resulting GHCR package's visibility to **Public** so end users can pull

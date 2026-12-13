@@ -78,12 +78,18 @@ def resolve_build_source(settings, *, cache_dir=None, offline=False, dry_run=Fal
                 with feedback.heartbeat("Checking the latest published Flare image", interval=10):
                     published = latest(settings)
             except Exception as error:
-                feedback.progress("Flare: compatible prebuilt latest is unavailable; resolving upstream main for an exact image or local build",
-                                  stage="image_fallback")
+                feedback.progress(
+                    "Flare: compatible prebuilt latest is unavailable; resolving upstream main for an exact image or local build",
+                    stage="image_fallback",
+                )
                 feedback.report("Prebuilt latest lookup: " + str(error), level="debug", stage="image_resolve")
             else:
-                resolved = {"git_url": settings["git_url"], "ref": "main", "revision": published["git_revision"],
-                            "prebuilt_image": published["prebuilt_image"]}
+                resolved = {
+                    "git_url": settings["git_url"],
+                    "ref": "main",
+                    "revision": published["git_revision"],
+                    "prebuilt_image": published["prebuilt_image"],
+                }
                 return _save_resolution(settings, resolved, path, feedback)
         feedback.progress("Flare: resolving main to an exact commit", stage="source_resolve")
         try:
@@ -119,8 +125,11 @@ def resolve_build_source(settings, *, cache_dir=None, offline=False, dry_run=Fal
         stage="source_resolve",
         status="succeeded",
     )
-    return {**settings, "git_revision": resolved["revision"],
-            **({"prebuilt_image": resolved["prebuilt_image"]} if resolved.get("prebuilt_image") else {})}
+    return {
+        **settings,
+        "git_revision": resolved["revision"],
+        **({"prebuilt_image": resolved["prebuilt_image"]} if resolved.get("prebuilt_image") else {}),
+    }
 
 
 def _save_resolution(settings, resolved, path, feedback):
@@ -184,7 +193,8 @@ class FlareBuilder(BuilderPlugin):
         reference = image_reference(settings)
         host, ssh = resolve_build_host(hosts, transfer_mode, config, ssh_kwargs, dry_run)
         feedback.progress(
-            "Flare image: reuse, pull, or build %s at Git %s on %s (%s)" % (reference, settings["git_revision"], host, settings["platform"]),
+            "Flare image: reuse, pull, or build %s at Git %s on %s (%s)"
+            % (reference, settings["git_revision"], host, settings["platform"]),
             stage="image_prepare",
             host=host,
         )
@@ -229,8 +239,14 @@ class FlareBuilder(BuilderPlugin):
                     result = session.execute(host, arguments, timeout=settings["timeout"])
             if result.returncode:
                 raise RuntimeError(f"{host}: Flare image build failed: {result.stderr.decode(errors='replace').strip()}")
+            prepared = json.loads(result.stdout)
+            reference = _text(prepared["image"], "prepared Flare image")
             feedback.progress(
-                "%s: %s" % (host, result.stdout.decode(errors="replace").strip()), stage="image_prepare", host=host, status="succeeded"
+                "%s: %s" % (host, prepared["message"]),
+                stage="image_prepare",
+                host=host,
+                status="succeeded",
+                metrics={"image": reference, "revision": prepared["git_revision"]},
             )
         finally:
             session.close()

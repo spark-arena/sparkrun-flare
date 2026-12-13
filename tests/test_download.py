@@ -470,3 +470,45 @@ def test_published_hf_id_default_with_inferred_node_mode(self_recipe, world):
         runtime.generate_command(recipe, {"served_model_name": "cli-alias"}, world > 1, num_nodes=world, head_ip="192.0.2.1")
     )
     assert argv[argv.index("--served-model-name") + 1] == "cli-alias"
+
+
+def test_published_core_verifier_uses_each_hosts_resident_image(self_recipe, monkeypatch):
+    from unittest.mock import Mock
+    from sparkrun_flare import _compat, download
+    from sparkrun_flare.runtime import FlareRuntime
+    from test_recipe import context
+
+    recipe = self_recipe(2, model="org/published", model_revision="a" * 40, flare={"download": DOWNLOAD})
+    ctx = context(recipe)
+    ctx.plan.host_list = ("head", "peer")
+    ctx.plan.runtime = FlareRuntime()
+    remote = "ghcr.io/spark-arena/sparkrun-flare@sha256:" + "b" * 64
+    installed = {"head": "sha256:" + "c" * 64, "peer": "sha256:" + "d" * 64}
+    session = Mock()
+    monkeypatch.setattr(_compat, "scope_operation", lambda *a, **kw: (None, {}))
+    monkeypatch.setattr(_compat, "published_cache_dirs", lambda *a: {host: "/cache/hf" for host in installed})
+    monkeypatch.setattr("sparkrun.plugins.open_cluster_host_session", lambda *a, **kw: session)
+    monkeypatch.setattr("sparkrun.plugins.resolve_hf_token", lambda: None)
+    monkeypatch.setattr("sparkrun_flare.publisher_trust.authorize", lambda *a, **kw: None)
+    monkeypatch.setattr(download, "get_feedback", lambda *a, **kw: Mock())
+
+    def resolve(image, host, **kwargs):
+        assert image == remote and kwargs["session"] is session
+        return installed[host]
+
+    monkeypatch.setattr("sparkrun.plugins.resolve_distributed_image", resolve)
+    seen = set()
+
+    def call(session, host, operation, settings, timeout, **kwargs):
+        assert settings["native"][-1] == installed[host]
+        seen.add(host)
+        if operation == "metadata":
+            return {"plans": [{"files": ["model.safetensors"]}] * 2, "profile": {}}
+        return {"missing": []}
+
+    monkeypatch.setattr(download, "call", call)
+    accepted = Mock()
+    monkeypatch.setattr(download, "verify_and_accept", accepted)
+    state = download.prepare_published(ctx, {host: {"uid": 1000, "gid": 1000} for host in installed}, remote)
+    assert state["image"] == remote and seen == set(installed)
+    assert {host: settings["native"][-1] for host, settings in accepted.call_args.args[2].items()} == installed

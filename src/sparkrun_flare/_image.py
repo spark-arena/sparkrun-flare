@@ -7,6 +7,18 @@ from pathlib import Path
 DEFAULT_GIT_URL = "https://github.com/NVIDIA/hyperflare-inference.git"
 IMAGE_REPOSITORY = "ghcr.io/spark-arena/sparkrun-flare"
 
+# Closed compatibility snapshot for public recipes exported before portable
+# image provenance. Do not extend it: new exports must retain repository@digest.
+# Verified publication: git-3f238fdde5d7d78b36ae4e4f, upstream
+# 1204b6d1e03941487feb877e937a622cb47aea5b. These are its index and ARM64
+# manifest digests, respectively; neither is its image config digest.
+LEGACY_PUBLISHED_IMAGE_DIGESTS = frozenset(
+    {
+        "sha256:398666e7bc70f0c385f5592c1a321e93563f4e278e933020a3936d71dc760e7d",
+        "sha256:ede56fd97f2abb35b0ac37ed287cc3766124462f91edc680a1572eb909c47cce",
+    }
+)
+
 
 def definition(settings, dockerfile, assets):
     return {

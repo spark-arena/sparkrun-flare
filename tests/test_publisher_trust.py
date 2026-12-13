@@ -49,9 +49,10 @@ def test_api_approval_discloses_verified_identity_and_remembers_key(trust_fixtur
     publisher_trust.authorize(context, DOWNLOAD, plan)  # remembered consent needs no handler
 
 
-def test_missing_handler_and_general_recipe_trust_do_not_approve(trust_fixture):
+@pytest.mark.parametrize("recipe_trust", [False, True])
+def test_missing_handler_and_general_recipe_trust_do_not_approve(trust_fixture, recipe_trust):
     path, context, plan = trust_fixture
-    context.options = SimpleNamespace(yes=True, trust=True)
+    context.options = SimpleNamespace(yes=True, trust=recipe_trust)
     with pytest.raises(ConfirmationRequired):
         publisher_trust.authorize(context, DOWNLOAD, plan)
     assert not path.exists()

@@ -109,20 +109,25 @@ else: sys.exit('unsupported ' + repr(args))
 
 def test_exact_commit_build_and_reuse_without_git(build_fixture):
     settings, path, source = build_fixture
-    assert _build_host.build(settings).startswith("Built")
+    assert _build_host.build(settings)["message"].startswith("Built")
     state = json.loads(path.read_text())
     assert state["builds"] == [settings["git_revision"]]
     assert state["dockerfiles"] == ["FROM scratch\n"]
     assert (source / "Dockerfile").read_text() == "FROM scratch\n"
     assert list(state["images"]) == [settings["image"]]
     source.rename(source.with_name("source-unavailable"))
-    assert _build_host.build(settings).startswith("Reusing")
+    assert _build_host.build(settings)["message"].startswith("Reusing")
     assert json.loads(path.read_text())["builds"] == state["builds"]
 
 
 def registry_image(settings):
-    return {"Id": "sha256:published", "Os": "linux", "Architecture": "arm64",
-            "Config": {"Labels": {"io.sparkrun.flare.build": json.dumps(settings["identity"], sort_keys=True, separators=(",", ":"))}}}
+    return {
+        "Id": "sha256:" + "c" * 64,
+        "RepoDigests": ["ghcr.io/spark-arena/sparkrun-flare@sha256:" + "b" * 64],
+        "Os": "linux",
+        "Architecture": "arm64",
+        "Config": {"Labels": {"io.sparkrun.flare.build": json.dumps(settings["identity"], sort_keys=True, separators=(",", ":"))}},
+    }
 
 
 def test_prebuilt_image_is_pulled_verified_and_cached_without_source_checkout(build_fixture):
@@ -131,19 +136,23 @@ def test_prebuilt_image_is_pulled_verified_and_cached_without_source_checkout(bu
     source.rename(source.with_name("unavailable-source"))
     row = registry_image(settings)
     path.write_text(json.dumps({"images": {}, "builds": [], "registry": {settings["prebuilt_image"]: row}}))
-    assert _build_host.build(settings).startswith("Pulled")
+    result = _build_host.build(settings)
+    assert result["message"].startswith("Pulled")
+    assert result["image"] == row["RepoDigests"][0]
     state = json.loads(path.read_text())
     assert state["builds"] == []
     assert state["images"][settings["image"]] == row
     assert state["pulls"] == [["pull", "--platform", "linux/arm64", settings["prebuilt_image"]]]
-    assert _build_host.build({**settings, "offline": True}).startswith("Reusing")
+    cached = _build_host.build({**settings, "offline": True})
+    assert cached["message"].startswith("Reusing")
+    assert cached["image"] == result["image"]
     assert json.loads(path.read_text())["pulls"] == state["pulls"]
 
 
 def test_prebuilt_cache_miss_reports_source_build_fallback(build_fixture, capsys):
     settings, path, _ = build_fixture
     settings["prebuilt_image"] = "ghcr.io/spark-arena/sparkrun-flare:git-unpublished"
-    assert _build_host.build(settings).startswith("Built")
+    assert _build_host.build(settings)["message"].startswith("Built")
     assert "Matching prebuilt image is unavailable" in capsys.readouterr().err
     assert json.loads(path.read_text())["builds"] == [settings["git_revision"]]
 
@@ -197,7 +206,7 @@ def test_concurrent_builds_publish_once(build_fixture):
     settings, path, _ = build_fixture
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(_build_host.build, [settings, settings]))
-    assert sum(result.startswith("Built") for result in results) == 1
+    assert sum(result["message"].startswith("Built") for result in results) == 1
     assert len(json.loads(path.read_text())["builds"]) == 1
 
 
@@ -208,7 +217,7 @@ def test_failed_build_is_not_cached_and_can_retry(build_fixture, monkeypatch):
         _build_host.build(settings)
     assert settings["image"] not in json.loads(path.read_text())["images"]
     monkeypatch.delenv("FAKE_DOCKER_FAIL")
-    assert _build_host.build(settings).startswith("Built")
+    assert _build_host.build(settings)["message"].startswith("Built")
 
 
 def test_offline_refuses_cache_miss_and_reuses_hit(build_fixture):
@@ -217,7 +226,7 @@ def test_offline_refuses_cache_miss_and_reuses_hit(build_fixture):
         _build_host.build({**settings, "offline": True})
     assert not path.exists()
     _build_host.build(settings)
-    assert _build_host.build({**settings, "offline": True}).startswith("Reusing")
+    assert _build_host.build({**settings, "offline": True})["message"].startswith("Reusing")
 
 
 @pytest.mark.parametrize("fault", ["identity", "architecture", "daemon"])
@@ -253,17 +262,25 @@ def test_explicit_image_is_authoritative_without_host_calls(self_recipe, monkeyp
     assert FlareBuilder().prepare(recipe.container, recipe, ["head"]) == recipe.container
 
 
+@pytest.mark.parametrize("portable", [False, True])
 @pytest.mark.parametrize("mode,host", [("local", "localhost"), ("push", "localhost"), ("delegated", "head")])
-def test_builder_uses_distribution_source_and_closes_session(self_recipe, monkeypatch, mode, host):
+def test_builder_uses_distribution_source_and_closes_session(self_recipe, monkeypatch, mode, host, portable):
     from sparkrun_flare import _compat
     from sparkrun.transports.session import HostCommandResult
 
     calls = []
+    remote = "ghcr.io/spark-arena/sparkrun-flare@sha256:" + "b" * 64
 
     class Session:
         def execute(self, selected, argv, **kwargs):
             calls.append((selected, json.loads(argv[-1]), kwargs["timeout"]))
-            return HostCommandResult(selected, 0, stdout=b"built")
+            return HostCommandResult(
+                selected,
+                0,
+                stdout=json.dumps(
+                    {"image": remote if portable else json.loads(argv[-1])["image"], "message": "built", "git_revision": "a" * 40}
+                ).encode(),
+            )
 
         def close(self):
             calls.append("closed")
@@ -271,7 +288,8 @@ def test_builder_uses_distribution_source_and_closes_session(self_recipe, monkey
     monkeypatch.setattr(_compat, "build_session", lambda ssh: Session())
     recipe = self_recipe(flare={"build": {"timeout": 42, "platform": "linux/arm64", "git_revision": "a" * 40}})
     ref = FlareBuilder().prepare("", recipe, ["head"], transfer_mode=mode, ssh_kwargs={})
-    assert calls[0][0] == host and calls[0][1]["image"] == ref and calls[0][2] == 42
+    assert calls[0][0] == host and calls[0][2] == 42
+    assert ref == (remote if portable else calls[0][1]["image"])
     payload = calls[0][1]
     assert hashlib.sha256(payload["dockerfile"].encode()).hexdigest() == payload["identity"]["dockerfile"]
     assert calls[-1] == "closed"
@@ -319,9 +337,20 @@ def test_delegated_localhost_keeps_cluster_principal(self_recipe, monkeypatch, m
     seen = []
 
     class Session:
-        def execute(self, host, *args, **kwargs):
+        def execute(self, host, argv, **kwargs):
             assert host == "localhost"
-            return HostCommandResult(host, 0)
+            settings = json.loads(argv[-1])
+            return HostCommandResult(
+                host,
+                0,
+                stdout=json.dumps(
+                    {
+                        "image": settings["image"],
+                        "message": "built",
+                        "git_revision": settings["git_revision"],
+                    }
+                ).encode(),
+            )
 
         def close(self):
             pass
@@ -445,3 +474,24 @@ def test_main_resolution_failure_requires_explicit_offline_or_pin(build_fixture,
     monkeypatch.setattr(builder.subprocess, "run", unavailable)
     with pytest.raises(RuntimeError, match="Cannot resolve Flare main"):
         builder.resolve_build_source(settings, cache_dir=tmp_path)
+
+
+@pytest.mark.parametrize("digests", [[], ["ghcr.io/spark-arena/sparkrun-flare@sha256:" + "d" * 64]])
+def test_cached_image_does_not_claim_a_different_latest_publication(build_fixture, digests):
+    settings, path, _ = build_fixture
+    settings["prebuilt_image"] = "ghcr.io/spark-arena/sparkrun-flare@sha256:" + "e" * 64
+    row = registry_image(settings)
+    row["RepoDigests"] = digests
+    path.write_text(json.dumps({"images": {settings["image"]: row}, "builds": []}))
+    result = _build_host.build(settings)
+    assert result["image"] == (digests[0] if digests else settings["image"])
+    assert "pulls" not in json.loads(path.read_text())
+
+
+def test_successful_digest_pull_is_retained_when_docker_omits_repo_digests(build_fixture):
+    settings, path, _ = build_fixture
+    settings["prebuilt_image"] = "ghcr.io/spark-arena/sparkrun-flare@sha256:" + "b" * 64
+    row = registry_image(settings)
+    row["RepoDigests"] = []
+    path.write_text(json.dumps({"images": {}, "builds": [], "registry": {settings["prebuilt_image"]: row}}))
+    assert _build_host.build(settings)["image"] == settings["prebuilt_image"]

@@ -133,8 +133,14 @@ class FlareExecutionStrategy:
         return prepare_runtime_activation(context, context.prepared.state)
 
     def activate(self, context, receipt):
+        import re
+
         runtime, kwargs = receipt
-        return ActivationResult(rc=runtime.run(**kwargs))
+        info = {}
+        revision = context.prepared.receipts.get("flare.source", {}).get("git_revision")
+        if not context.execution.plan.recipe.container and re.fullmatch(r"[0-9a-f]{40}", str(revision)):
+            info["flare_git_revision"] = revision
+        return ActivationResult(rc=runtime.run(**kwargs), runtime_info=info)
 
 
 FLARE_STRATEGY = FlareExecutionStrategy()
@@ -164,11 +170,11 @@ def _resolve_source(context, receipts):
 
 
 def _prepare_image(context, receipts):
-    from ._compat import scope_operation, stage_auxiliary_image
+    from ._compat import scope_operation, stage_auxiliary_image, resolve_legacy_image_id
 
     recipe = context.plan.recipe
     if recipe.container:
-        reference = recipe.container
+        reference = resolve_legacy_image_id(context, recipe.container)
     else:
         scoped, ssh = scope_operation(context.plan.cluster, sctx=context.sctx, prepare=False)
         settings = receipts["flare.source"]

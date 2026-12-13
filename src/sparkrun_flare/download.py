@@ -146,7 +146,7 @@ def relay(session, head, peer, source, destination, name, timeout, *, feedback=N
 
 def prepare_published(context, facts, image):
     from ._compat import scope_operation, published_cache_dirs
-    from sparkrun.plugins import open_cluster_host_session, resolve_hf_token
+    from sparkrun.plugins import open_cluster_host_session, resolve_hf_token, resolve_distributed_image
 
     recipe = context.plan.recipe
     feedback = get_feedback("flare", sctx=context.sctx, logger=logger)
@@ -211,7 +211,7 @@ def prepare_published(context, facts, image):
                 "type=bind,src=/etc/passwd,dst=/etc/passwd,readonly",
                 "--entrypoint",
                 "sparkrun-flare-core",
-                image,
+                resolve_distributed_image(image, host, ssh_kwargs=ssh, session=session),
             ]
             item = {
                 **options,
