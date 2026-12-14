@@ -1,4 +1,5 @@
 include plugin.toml dev.sh
+include THIRD_PARTY_NOTICES.md
 recursive-include scripts *.py
 recursive-include examples *.yaml
 recursive-include tests *.py

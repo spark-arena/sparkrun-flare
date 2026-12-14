@@ -15,5 +15,10 @@ flare-cli/src/hub_fixtures.rs at revision 45e1c1ad684fa35216e4d29fdf55e9775e3fba
 Copyright 2026 NVIDIA CORPORATION & AFFILIATES and Flare community contributors,
 under the Apache License, Version 2.0. The CPU metadata helper links upstream
 Flare libraries without modifying the serving CLI.
-This distribution does not bundle the Flare runtime, official model recipes,
-or model weights.
+The Python plugin distribution does not bundle the Flare runtime, official
+model recipes, or model weights. Separately built OCI images do bundle runtime
+and, for preparation images, recipe/toolchain/dependency components. Their
+licenses and notice locations are documented in THIRD_PARTY_NOTICES.md and
+retained inside each image under /usr/share/doc/sparkrun-flare and
+/usr/share/doc/flare. The Apache-2.0 plugin license does not relicense those
+components. Model weights and generated cores are not included in either image.

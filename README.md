@@ -271,7 +271,7 @@ The plugin performs these steps:
    interface discovery, preferring the fabric address and then management IP.
 2. Build or reuse the serving image and a separate preparation image from the
    pinned core and recipe sources. The preparation image installs Python 3.12,
-   Ignition, the official recipe catalog, Python dependencies (including cuTile
+   Ignition, the selected recipe catalog, Python dependencies (including cuTile
    and its compiler), CUDA development tools,
    Rust, Flare, and compiler/system libraries. Sparkrun distributes the images to the selected hosts.
 3. Provision private host state, local signing credentials, a shared preparation
@@ -294,6 +294,118 @@ Image builds use host networking, including on hosts without a Docker bridge.
 the host session into a private temporary environment file and removed after
 preparation. It is never put into a recipe, image layer, or serving container.
 
+## Core selection and lifecycle commands
+
+`sparkrun run recipe.yaml` and `sparkrun flare run recipe.yaml` use the same
+execution API. A recipe can declare both `flare.download` and `flare.prepare`.
+Automatic selection tries its published core first, then a compatible recorded
+local capture, then managed preparation. A missing repository, missing required
+files, unsupported TP selection, GPU architecture mismatch, or insufficient
+signed context/concurrency can select preparation. Invalid signatures, checksum
+failures, publisher consent rejection, and HTTP authorization failures stop the
+operation. Network failures can reuse a verified local capture, but never start
+a new capture merely because HF is unreachable. Neither run nor prepare uploads
+anything.
+
+The existing shorthand stays valid, including when combined with preparation:
+
+```yaml
+model: owner/model
+model_revision: FULL_LOWERCASE_40_CHARACTER_HF_COMMIT
+flare:
+  download:
+    publisher_namespace: owner
+    publisher_fingerprint: LOWERCASE_64_CHARACTER_KEY_FINGERPRINT
+  prepare:
+    max_concurrency: 1
+```
+
+Shorthand uses the top-level repository/revision for **both** download and
+preparation. Existing shorthand serialization, recipe fingerprints, download
+cache identities and publisher consent stay unchanged. `metadata.base_model`
+remains an estimation hint; it never silently becomes a preparation source.
+
+For a distinct checkpoint and published core, keep the checkpoint in top-level
+`model`/`model_revision` and add **both** `flare.download.repository` and
+`flare.download.revision`. The nested revision accepts a full lowercase HF SHA
+or `main`; main resolves to an immutable commit before acquisition, with the
+resolution cached for offline reuse. Omitting one member of the pair is an
+error. Legacy top-level download revisions still require a full SHA. The default
+served-model name and Sparkrun workload identity continue to use the top-level
+model. There is no second `flare.core` schema.
+
+```sh
+# Ensure a core is ready; no serving workload is launched.
+sparkrun flare prepare recipe.yaml --cluster lab --trust
+# Select source capture, or force a fresh immutable capture.
+sparkrun flare prepare recipe.yaml --cluster lab --from-source --trust
+sparkrun flare prepare recipe.yaml --cluster lab --rebuild --trust
+# Show provenance records and the next selection route, without capture.
+sparkrun flare inspect recipe.yaml --cluster lab --json
+# Thin run alias; explicit local/published/prepare selection is also available.
+sparkrun flare run recipe.yaml --cluster lab --source local --trust
+# Export an existing core to a new directory on the first selected host.
+sparkrun flare export recipe.yaml --cluster lab --output /srv/cores/review --trust
+# Sign and publish an existing local capture (or pass --artifact /srv/cores/review).
+sparkrun flare publish recipe.yaml --cluster lab --trust --repo owner/core \
+  --signing-key /secure/publisher.pem --namespace owner --publisher-name 'Owner'
+```
+
+Preparation records retain the exact serving/preparation images, resolved
+preparation source revisions, settings and ordered GPU identities. Subsequent
+local reuse checks these records before resolving moving engine/recipe main
+branches or building a preparation image. Changed capture requirements create a
+new identity. `--rebuild` creates a fresh capture without replacing the previous
+core. Corrupt or partial local records stop with an error.
+
+Export verifies all selected ranks and copies only the native-selected file
+closure, public profile, provenance and checksums. Its output owns its bytes;
+editing it does not change the cached core. Cached published cores can be
+exported offline, gathering already-cached peer payloads onto the first host.
+Export never downloads missing model bytes, captures, signs or uploads. Allow
+space for a full independent copy on the first host.
+
+Publish operates on an existing capture record, or an explicit standalone
+bundle; it never captures or starts inference. A CPU-only preparation container
+promotes it to a production signer, preserves the signed checkpoint license,
+verifies every rank, and stages the public profile, provenance, license metadata
+and full SHA-256 manifest. Missing checkpoint license metadata is an error.
+Staged publications persist under the head's Flare cache for retries. The HF
+client preuploads/deduplicates large blobs, then makes one parent-guarded commit
+containing the complete publication. The result includes a commit-pinned
+`flare.download` mapping. `--create-repo` explicitly permits creation of a private
+repository; existing repository visibility is retained.
+
+Signing keys and passphrase files must be owner-only controller files. Encrypted
+keys prompt for a passphrase, or accept `--passphrase-file`. Credentials travel
+on private stdin, never command arguments or bundle files. Publication also
+needs HF write access through Sparkrun's normal token resolution. Publish dry
+runs perform no upload or signing. Image workflows publish container artifacts
+separately; they never publish model cores.
+
+### Ignition graph benchmarks
+
+```sh
+sparkrun flare ignition-bench recipe.yaml --cluster lab --trust -- \
+  --prefill --contexts 0 --repetitions 30 --output prefill.json
+```
+
+This configures the selected preparation image, checkpoint revision, derived
+checkpoint config, preparation environment and caches from the recipe. Recipe
+preparation flags supply defaults; benchmark arguments after `--` pass through
+to the selected Ignition version and can override those defaults. Sparkrun owns
+the model, config and GPU/topology flags. Normal `--help` documents the wrapper;
+`-- --help` requests the upstream benchmark help.
+
+Upstream bench currently runs on local GPUs and has no export/join protocol.
+The wrapper uses **GPU 0 on the first selected host**, even for a multi-host
+serving recipe; it does not simulate a distributed benchmark. Use an HF recipe
+with `flare.prepare`, rather than a published-only core recipe. The GPU must be
+idle; the command does not evict serving workloads. It exports no core and
+starts no HTTP server. Relative output paths persist in
+`~/.cache/sparkrun/flare/home` on that host; absolute paths refer to the container
+mounts. `--dry-run --json` shows the exact upstream argv and selected host.
+
 ## Defaults and overrides
 
 | Setting | Default / behavior |
@@ -302,7 +414,7 @@ preparation. It is never put into a recipe, image layer, or serving container.
 | `flare.build.git_url` | `https://github.com/NVIDIA/hyperflare-inference.git` |
 | `flare.build.git_revision` | `main`: prefer the latest compatible published serving image; otherwise resolve upstream main to a full commit SHA |
 | `flare.build.recipes_git_url` | `https://github.com/local-inference-lab/hyperflare-recipes.git` |
-| `flare.build.recipes_git_revision` | `97c88117c32697b88a1b1eb09415e4a130d33e98` |
+| `flare.build.recipes_git_revision` | `main`: resolve the default recipe repository main to a full commit SHA for preparation |
 | `flare.build.platform` | `auto`, detected on the serving hosts; an explicit `linux/arm64` or `linux/amd64` must match |
 | `flare.build.timeout` | **3600 seconds per image build**, including its lock wait |
 | `flare.prepare.timeout` | **7200 seconds** for checkpoint download, package capture, staging, transfer, and verification |
@@ -316,6 +428,11 @@ Managed `flare.prepare` accepts `max_concurrency`, `compile_workers`,
 `lock_gpu_clocks`, and `reuse_weights`, plus the timeout and optional preparation
 port above. `reuse_weights` requires a compatible core in Ignition's cache.
 Omitted capacity/compiler settings use upstream defaults and automatic sizing.
+Managed preparation also accepts `checkpoint_config`, a recursive JSON-object
+merge into a separate checkpoint config with hardlinked weights, and `env`, a
+mapping of environment names to single-line strings for preparation containers.
+Both affect the artifact identity. The original HF snapshot stays unchanged;
+`HOME`, HF cache environment variables, and `HF_TOKEN` remain managed.
 Do not repeat the source model in `flare.prepare.model`: use top-level `model`
 and `model_revision`. Host executable/config paths and a hard-coded rendezvous
 are unnecessary in managed recipes. Unknown settings are rejected.
@@ -327,21 +444,36 @@ prepare both images automatically. `builder: flare` is registered for explicitly
 selected builder workflows; it is unnecessary with the `flare:` mapping.
 
 The default first checks `ghcr.io/spark-arena/sparkrun-flare:latest`. It requires
-both Linux architectures and checks the selected image's upstream source,
-Dockerfile, patch, helper, build format, and CPU architecture against this plugin.
-The run pins the image index digest and records its exact upstream commit, even
-if `latest` changes during preparation. Serving and preparation images use that
-same immutable commit. This avoids compiling locally when upstream main advances
-before the next successful CI publication. A missing, unreachable, or incompatible
-`latest` reports a fallback: resolve official upstream main, try its exact image,
-then compile locally if that image is unavailable. A pulled image with conflicting
-identity or architecture fails validation.
+both Linux architectures and authenticates the selected manifest/config by
+digest. Exact image matches are reused directly. A separate serving-engine
+contract checks upstream source/revision, CPU architecture and the engine's
+build/runtime definition. Known older published image definitions have an
+explicit compatibility mapping; arbitrary old or patched images are rejected.
+
+Ordinary serving can reuse a compatible published image unchanged. Hybrid
+`download` plus `prepare` selection needs additional signed capacity and GPU
+architecture metadata from the verification helper. If the serving engine is
+compatible but that helper/packaging is behind, the builder derives an image
+from the pinned base and updates only the helper/notices. It fingerprints
+`/usr/local/bin/flare` before and after augmentation and refuses to cache an
+image if that executable changed. Source capture selected explicitly does not
+require the extra published-core metadata. Explicit `container:` references
+remain authoritative; an old verifier missing required selection metadata can
+reuse a verified local capture, or gives an actionable error if none exists.
+Missing verifier metadata never triggers an expensive capture.
+
+If no exact image or compatible engine base is available, the builder falls back
+to a full pinned source build. A serving-helper augmentation failure stops with
+its build log; recompiling the same engine would not repair that failure.
+Preparation-only Python recipe changes use the separate preparation base path
+below. The selected engine commit remains shared by serving and preparation.
 
 Set `flare.build.git_revision` to a full commit SHA to pin source explicitly and
-skip `latest` selection. The official recipe source remains pinned separately. Dry runs
-do not contact Git. Offline runs reuse the saved main resolution under the
-controller cache's `flare/source-*.json` and require the corresponding images to
-already be cached. An online resolution failure does not silently use stale
+skip `latest` selection. Recipe `main` is resolved separately during preparation;
+set `flare.build.recipes_git_revision` to a full commit SHA to pin that source
+explicitly. Dry runs do not contact Git. Offline runs reuse saved resolutions
+under the controller cache's `flare/source-*.json` and
+`flare/recipes-source-*.json` and require the corresponding images to be cached. An online resolution failure does not silently use stale
 source: retry, select offline mode, or supply an explicit commit.
 
 ### Published serving images
@@ -360,19 +492,106 @@ supports an exact upstream commit and forced rebuilding.
 | `git-<24-hex-build-hash>` | Exact upstream commit plus bundled serving inputs, shared by both architectures |
 | `git-<24-hex-build-hash>-arm64` / `-amd64` | Individual native build outputs used to assemble the manifest |
 | `upstream-<full-commit-SHA>` | Convenience alias for the latest plugin build at that upstream commit |
+| `engine-<compatibility-hash>` | Reusable serving engine; helper/notices changes do not change this alias |
 | `@sha256:<index-digest>` | Immutable image selected from `latest` for a run |
 
-The build hash includes the Dockerfile, patch, and helper; it is not a shortened
+The build hash includes the Dockerfile, helper, notices and collection code; it is not a shortened
 upstream SHA. Per-platform image labels retain the complete identity and upstream
 SHA. Local cache tags remain `sparkrun-flare:git-<platform-build-hash>-arm64` or
 `-amd64`; these include CPU architecture in their hash and differ from registry
-tags. The `latest` and `upstream-*` aliases can move; exact build tags and digests
-are the references used for reproducible selection.
+tags. Registry tags can move, including after a forced rebuild. Immutable image
+digests identify the exact distributed artifact.
 
 The serving image excludes model weights and the Python/CUDA preparation stack.
-Managed checkpoint preparation still builds its separate, larger preparation
-image locally. Normal prepared-core recipes use the smaller published serving
-image and download model files separately into the HF cache.
+Normal prepared-core recipes use the smaller published serving image and download
+model files separately into the HF cache.
+
+### Build images ahead of core preparation
+
+Both image roles use Sparkrun's registered builder and shared distribution path:
+
+```sh
+sparkrun build recipe.yaml --cluster lab --trust
+sparkrun build recipe.yaml --cluster lab --trust --builder-option kind=prepare
+# Image builds can target one host even if the serving recipe uses TP4.
+sparkrun build recipe.yaml --hosts spark-a --trust --builder-option kind=prepare
+```
+
+The default role is `serve`; `kind=prepare` selects the Python/Ignition image.
+These operations build or obtain images and stage them on the selected hosts.
+They do not download model weights, capture GPU graphs, acquire a model core,
+start inference or upload anything. Busy GPUs and inference node-count limits
+do not prevent image preparation. `--rebuild` requests an image rebuild;
+`flare prepare --rebuild` instead requests a fresh model-core capture.
+
+The Flare lifecycle calls the same registered builder machinery when an image
+is actually needed. `flare prepare` continues to acquire/capture without
+serving; `run` selects published → verified local → capture as before.
+Preparation images remain lazy: a usable published or local core does not cause
+a preparation-image build. Export/publish still consume existing artifacts.
+
+### Published preparation images
+
+The [preparation workflow](.github/workflows/prepare-container-images.yml) runs
+after successful serving-image publication, daily to catch recipe-only updates,
+and when its build inputs change. Native ARM64 and AMD64 runners publish to
+`ghcr.io/spark-arena/sparkrun-flare-prepare`. Its default engine revision follows
+the compatible published serving `latest`, while its recipe repository defaults
+to `local-inference-lab/hyperflare-recipes` tracking `main`. Both are resolved to
+full commit SHAs once in the resolve job and passed unchanged to both builds.
+Manual dispatch also accepts engine `main` or an exact engine SHA, a different
+public GitHub recipe repository, and recipe `main` or an exact recipe SHA.
+
+Preparation tags use `git-<24-hex-build-hash>` and per-architecture suffixes,
+with the recipe URL/commit included in the hash. There is no mutable preparation
+`latest` alias: managed preparation computes its exact required identity and
+tries that published image first. It verifies labels and architecture after
+pulling, retains the registry digest, and falls back to a local source build
+when the exact publication is unavailable. A mismatched pulled image fails
+validation. The serving image's digest cannot be used as a preparation image.
+Offline runs require a matching resident image and cached main resolutions.
+
+Before a full preparation build, the builder checks resident preparation images,
+then the published `engine-<compatibility-hash>` alias. Only recipe URL/revision
+may differ: engine commit/source, platform, full Dockerfile, build format,
+notice/collector inputs and recipe-update helper must all match. Local bases are
+pinned by image ID under an owned temporary tag; registry bases are pulled and
+validated before use, and CI derives from their immutable registry digest.
+
+The derived Dockerfile replaces the entire recipe checkout and runs `uv sync`
+against the new project/lock using the inherited Python environment. Unchanged
+dependencies and native engine binaries are reused; changed dependencies are
+installed and obsolete ones removed. The effective lock, Python licenses and
+inventories are regenerated, with the inherited Rust toolchain notices checked
+against the actual compiler version. A failed local derivation retries a full
+source build. With no compatible base, the build starts from scratch. CI also
+uses this route when a compatible published base exists; manual `force` bypasses
+base reuse. The engine alias is a discovery hint, never an exact-recipe image
+or the identity used to authorize one.
+
+The workflow checks Ignition help, Flare version, Python/native imports and
+notice files on each architecture without a GPU. The combined manifest is
+published only after both builds and checks succeed. GPU export and kernel
+capture remain target-host operations; these CPU checks do not qualify a model.
+Custom recipe-source publications do not alter the default source selection.
+
+### Container licenses and notices
+
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) documents the different serving
+and preparation image contents. Both retain upstream Flare/native dependency
+licenses, notices from the compiler used to build them, OS copyright files,
+a version inventory and our integration LICENSE/NOTICE. Preparation additionally
+collects actual installed Python license files, CUDA EULAs, recipe notices,
+the effective dependency lock, and Heliopause's additional Rust dependency
+licenses. Missing required notices or package license texts fail the build.
+The preparation image includes components governed by NVIDIA terms; the plugin's
+Apache-2.0 license does not relicense the container as a whole.
+
+Read `/usr/share/doc/sparkrun-flare/THIRD_PARTY_NOTICES.md` inside either image
+for the inventories and full license-text locations. Both workflows attach
+SPDX SBOM and build-provenance attestations. uv is a build-only mount, so its
+binary is not included in the preparation image. Notice and collector changes
+invalidate both image identities.
 
 Published-image launches retain the actual registry manifest reference, including
 when reusing a cached image. Automatically resolved upstream commits are recorded
@@ -401,19 +620,20 @@ records the reference, supply the original complete registry reference. A local
 Docker config ID cannot substitute for a registry manifest digest.
 
 Maintainers: after pushing this workflow to the default branch, run it once and
-set the resulting GHCR package's visibility to **Public** so end users can pull
+set both resulting GHCR packages' visibility to **Public** so end users can pull
 anonymously. The workflow uses the repository's `GITHUB_TOKEN` with package-write
 permission; no separate registry secret is needed. Package visibility is separate
 from repository visibility; see [GitHub's Container registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
 
 Images are cached by source,
 resolved architecture, purpose, build format, and the corresponding bundled
-Dockerfile. The preparation image identity also includes the recipe source;
+Dockerfile. The preparation image identity also includes the resolved recipe source;
 changing only that source preserves the serving image cache. The recipe lockfile
 supplies the Python dependency baseline. During the image build, uv resolves it
 with Ignition and Heliopause from the selected core checkout and FlashInfer from
-that core's pinned source declaration, then checks the installed dependencies.
-Labels and architecture are checked before reuse,
+that core's source declaration, then checks the installed dependencies.
+The effective resolved lock and installed-package inventories are retained in
+the preparation image. Labels and architecture are checked before reuse,
 builds are serialized, and failed builds do not publish their final cache tag.
 Build logs remain under `~/.cache/sparkrun-flare/images/` on the build machine.
 
@@ -758,8 +978,8 @@ and performance require separate validation on the target hardware.
 Development targets Sparkrun's `develop-next` branch. The package declares
 `sparkrun>=0.4.4,<0.5`; development and integration checks should use the branch
 until its plugin contracts are released. Multi-host published-core serving
-requires upstream `--prestaged`; the official recipe source remains pinned to
-commit `97c88117`.
+requires upstream `--prestaged`. The default recipe catalog tracks
+`local-inference-lab/hyperflare-recipes` main and resolves it to an exact commit.
 
 Preparation uses the resolved core commit and the pinned model-recipe source.
 Serving images add the CPU signed-metadata planner described above without
@@ -795,6 +1015,11 @@ To use an existing checkout:
 export SPARKRUN_CHECKOUT=/home/drew/scitrera-dgx-spark-commander/oss-sparkrun
 source dev.sh init
 ```
+
+The image-only Flare build integration requires the accompanying core build
+capability/runtime-hook changes. Until those changes are released, use the local
+updated core checkout as shown above; the separately installed 0.4.4 CLI does
+not gain those changes automatically.
 
 An explicit checkout is used as-is; the helper does not switch, pull, or reset
 it. Without that override, set `SPARKRUN_BRANCH` to select another branch.

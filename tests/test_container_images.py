@@ -11,7 +11,13 @@ import sys
 import pytest
 
 from sparkrun_flare import _build_host, registry
-from sparkrun_flare._image import IMAGE_REPOSITORY, published_reference
+from sparkrun_flare._image import (
+    IMAGE_REPOSITORY,
+    PREPARE_IMAGE_REPOSITORY,
+    container_assets,
+    preparation_base_reference,
+    published_reference,
+)
 from sparkrun_flare.builder import build_identity, parse_build
 from test_prepare_host import git, commit
 
@@ -38,18 +44,115 @@ def test_ci_and_runtime_agree_on_build_identity_and_manifest_tag(architecture):
     assert published_reference({**plan["identity"], "git_url": "https://example.com/fork.git"}) is None
 
 
+@pytest.mark.parametrize("architecture", ["arm64", "amd64"])
+def test_preparation_ci_runtime_and_custom_recipe_sources_share_an_exact_identity(architecture):
+    settings = {
+        **parse_build({"platform": "linux/" + architecture, "git_revision": "a" * 40, "recipes_git_revision": "b" * 40}),
+        "kind": "prepare",
+    }
+    plan = ci.plan(
+        settings["git_revision"],
+        architecture,
+        PREPARE_IMAGE_REPOSITORY,
+        kind="prepare",
+        recipes_git_revision=settings["recipes_git_revision"],
+    )
+    assert plan["identity"] == build_identity(settings)
+    assert plan["image"] == published_reference(build_identity(settings))
+    assert plan["image"].startswith(PREPARE_IMAGE_REPOSITORY + ":git-")
+    changed = {**plan["identity"], "recipes_git_revision": "c" * 40}
+    assert published_reference(changed) != plan["image"]
+    fork = "https://github.com/example/recipes.git"
+    custom = ci.plan("a" * 40, architecture, PREPARE_IMAGE_REPOSITORY, kind="prepare", recipes_git_url=fork, recipes_git_revision="b" * 40)
+    assert custom["identity"] == build_identity({**settings, "recipes_git_url": fork})
+    assert custom["image"] != plan["image"]
+    assert published_reference({**plan["identity"], "container_assets": {}}) != plan["image"]
+
+
+def test_ci_preparation_resolver_needs_no_sparkrun_and_records_both_pins(tmp_path):
+    output = tmp_path / "outputs"
+    result = subprocess.run(
+        [sys.executable, "-I", str(SCRIPT), "resolve", "--kind", "prepare", "--upstream-ref", "a" * 40, "--recipes-git-revision", "b" * 40],
+        env={**os.environ, "GITHUB_OUTPUT": str(output)},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert output.read_text() == result.stdout
+    assert "recipes_git_revision=" + "b" * 40 in result.stdout
+    assert "repository=" + PREPARE_IMAGE_REPOSITORY in result.stdout
+
+
+@pytest.mark.parametrize("fault", ["hash", "path"])
+def test_context_rejects_notice_assets_that_disagree_with_identity(tmp_path, monkeypatch, fault):
+    monkeypatch.setattr(_build_host, "checkout_source", lambda *args: None)
+    assets = container_assets()
+    hashes = {key: hashlib.sha256(value.encode()).hexdigest() for key, value in assets.items()}
+    if fault == "hash":
+        assets["NOTICE"] = "tampered"
+    else:
+        assets["../escape"] = "invalid"
+    with pytest.raises(RuntimeError, match="notice assets"):
+        _build_host.prepare_context(
+            tmp_path, {"git_url": "source", "git_revision": "a" * 40, "container_assets": assets, "identity": {"container_assets": hashes}}
+        )
+    assert not (tmp_path / "sparkrun-container").exists()
+
+
+def test_container_assets_keep_the_canonical_plugin_notices():
+    assets = container_assets()
+    for name in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"):
+        assert assets[name] == (ROOT / name).read_text()
+
+
+def test_preparation_engine_alias_changes_for_all_inputs_except_recipe_source_and_architecture():
+    settings = {**parse_build({"git_revision": "a" * 40, "recipes_git_revision": "b" * 40, "platform": "linux/arm64"}), "kind": "prepare"}
+    identity = build_identity(settings)
+    reference = preparation_base_reference(identity)
+    assert reference == preparation_base_reference(
+        {**identity, "recipes_git_revision": "c" * 40, "recipes_git_url": "https://example.org/recipes.git"}
+    )
+    assert reference == preparation_base_reference({**identity, "platform": "linux/amd64"})
+    assert reference != preparation_base_reference({**identity, "git_revision": "d" * 40})
+    assert reference != preparation_base_reference({**identity, "container_assets": {}})
+
+
+@pytest.mark.parametrize("fault", [None, "revision", "platform", "dockerfile", "notice", "kind"])
+def test_derived_preparation_requires_a_verified_compatible_base(fault):
+    settings = {**parse_build({"git_revision": "a" * 40, "recipes_git_revision": "b" * 40, "platform": "linux/arm64"}), "kind": "prepare"}
+    settings["identity"] = build_identity(settings)
+    identity = {**settings["identity"], "recipes_git_revision": "c" * 40}
+    row = {"Os": "linux", "Architecture": "arm64", "Config": {"Labels": {}}}
+    if fault == "revision":
+        identity["git_revision"] = "d" * 40
+    if fault == "platform":
+        row["Architecture"] = "amd64"
+    if fault == "dockerfile":
+        identity["dockerfile"] = "changed"
+    if fault == "notice":
+        identity["container_assets"] = {}
+    if fault == "kind":
+        identity["kind"] = "serve"
+    row["Config"]["Labels"]["io.sparkrun.flare.build"] = json.dumps(identity)
+    assert _build_host.compatible_preparation_base(row, settings) is (fault is None)
+
+
 def test_ci_resolver_runs_without_sparkrun_and_emits_real_github_outputs(tmp_path):
     output = tmp_path / "outputs"
-    result = subprocess.run([sys.executable, "-I", str(SCRIPT), "resolve", "--upstream-ref", "a" * 40],
-                            env={**os.environ, "GITHUB_OUTPUT": str(output)}, text=True, capture_output=True, check=True)
+    result = subprocess.run(
+        [sys.executable, "-I", str(SCRIPT), "resolve", "--upstream-ref", "a" * 40],
+        env={**os.environ, "GITHUB_OUTPUT": str(output)},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
     assert output.read_text() == result.stdout
     assert "revision=" + "a" * 40 in result.stdout
     assert "image=" + ci.plan("a" * 40, "amd64", IMAGE_REPOSITORY)["image"] in result.stdout
 
 
 def test_ci_checks_both_platforms_not_just_attestations():
-    manifests = [{"platform": {"os": "unknown", "architecture": "unknown"}},
-                 {"platform": {"os": "linux", "architecture": "arm64"}}]
+    manifests = [{"platform": {"os": "unknown", "architecture": "unknown"}}, {"platform": {"os": "linux", "architecture": "arm64"}}]
     assert not ci.complete_manifest({"manifests": manifests})
     assert ci.complete_manifest({"manifests": manifests + [{"platform": {"os": "linux", "architecture": "amd64"}}]})
     assert not ci.complete_manifest({"config": {"architecture": "amd64"}})
@@ -72,8 +175,13 @@ def test_shared_context_stager_preserves_upstream_and_installs_helper_at_exact_r
     (source / "flare-cli/src/main.rs").write_text("after\n")
     commit(source, "moving head")
     assets = {"core.rs": "// CPU metadata helper\n"}
-    settings = {"git_url": str(source), "git_revision": revision, "dockerfile": "FROM scratch\n", "native_assets": assets,
-                "identity": {"native_assets": {key: hashlib.sha256(value.encode()).hexdigest() for key, value in assets.items()}}}
+    settings = {
+        "git_url": str(source),
+        "git_revision": revision,
+        "dockerfile": "FROM scratch\n",
+        "native_assets": assets,
+        "identity": {"native_assets": {key: hashlib.sha256(value.encode()).hexdigest() for key, value in assets.items()}},
+    }
     monkeypatch.chdir(tmp_path)
     target = Path("build-context") if relative else tmp_path / "context"
     _build_host.prepare_context(target, settings)
@@ -91,7 +199,7 @@ def test_latest_uses_verified_config_and_pins_the_index_digest(monkeypatch, faul
     settings = parse_build({"platform": "linux/arm64"})
     identity = build_identity({**settings, "git_revision": "a" * 40})
     if fault == "helper":
-        identity["native_assets"]["core.rs"] = "old helper"
+        identity["native_assets"]["core.rs"] = "0" * 64
     if fault == "legacy_patch":
         identity["native_assets"]["rank-local.patch"] = "a" * 64
     if fault == "source":
@@ -99,10 +207,17 @@ def test_latest_uses_verified_config_and_pins_the_index_digest(monkeypatch, faul
     index_digest = "sha256:" + "b" * 64
     manifest_digest = "sha256:" + "c" * 64
     config_digest = "sha256:" + "d" * 64
-    index = {"manifests": [{"platform": {"os": "linux", "architecture": arch}, "digest": manifest_digest}
-                           for arch in (["arm64"] if fault == "incomplete" else ["arm64", "amd64"])]}
-    config = {"config": {"Labels": {"io.sparkrun.flare.build": json.dumps(identity)}}, "os": "linux",
-              "architecture": "amd64" if fault == "architecture" else "arm64"}
+    index = {
+        "manifests": [
+            {"platform": {"os": "linux", "architecture": arch}, "digest": manifest_digest}
+            for arch in (["arm64"] if fault == "incomplete" else ["arm64", "amd64"])
+        ]
+    }
+    config = {
+        "config": {"Labels": {"io.sparkrun.flare.build": json.dumps(identity)}},
+        "os": "linux",
+        "architecture": "amd64" if fault == "architecture" else "arm64",
+    }
     calls = []
 
     def document(url, token=None, digest=None):
@@ -119,7 +234,14 @@ def test_latest_uses_verified_config_and_pins_the_index_digest(monkeypatch, faul
         return config, config_digest
 
     monkeypatch.setattr(registry, "document", document)
-    if fault:
+    if fault == "helper":
+        result = registry.latest(settings)
+        assert result == {
+            "git_revision": "a" * 40,
+            "serving_base_image": registry.IMAGE_REPOSITORY + "@" + index_digest,
+            "serving_base_identity": identity,
+        }
+    elif fault:
         with pytest.raises(ValueError):
             registry.latest(settings)
     else:

@@ -1,0 +1,211 @@
+name: Publish Flare preparation images
+
+on:
+  workflow_run:
+    workflows: [Publish Flare serving images]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '37 4 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: published (matching serving latest), main, or a full engine commit SHA
+        default: published
+        type: string
+      recipes_git_url:
+        description: Recipe repository (blank uses local-inference-lab/hyperflare-recipes)
+        default: ''
+        type: string
+      recipes_git_revision:
+        description: Recipe main or a full commit SHA (blank tracks main)
+        default: main
+        type: string
+      force:
+        description: Rebuild even if the complete matching image is already published
+        default: false
+        type: boolean
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/prepare-container-images.yml
+      - scripts/container-images.py
+      - src/sparkrun_flare/_image.py
+      - src/sparkrun_flare/_build_host.py
+      - src/sparkrun_flare/PrepareOverlay.Dockerfile
+      - src/sparkrun_flare/_prepare_project.py
+      - src/sparkrun_flare/Prepare.Dockerfile
+      - src/sparkrun_flare/_container_notices.py
+      - src/sparkrun_flare/container/**
+      - LICENSE
+      - NOTICE
+      - THIRD_PARTY_NOTICES.md
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flare-preparation-images
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
+      image: ${{ steps.source.outputs.image }}
+      repository: ${{ steps.source.outputs.repository }}
+      engine_image: ${{ steps.source.outputs.engine_image }}
+      build: ${{ steps.check.outputs.build }}
+      recipes_git_url: ${{ steps.source.outputs.recipes_git_url }}
+      recipes_git_revision: ${{ steps.source.outputs.recipes_git_revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve upstream and shared build identity
+        id: source
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'published' }}
+          RECIPES_GIT_URL: ${{ inputs.recipes_git_url }}
+          RECIPES_GIT_REVISION: ${{ inputs.recipes_git_revision || 'main' }}
+        run: |
+          python3 scripts/container-images.py resolve --kind prepare \
+            --upstream-ref "$UPSTREAM_REF" --serving-repository "ghcr.io/${GITHUB_REPOSITORY,,}" \
+            --recipes-git-url "$RECIPES_GIT_URL" --recipes-git-revision "$RECIPES_GIT_REVISION" \
+            --repository "ghcr.io/${GITHUB_REPOSITORY,,}-prepare"
+      - name: Skip unchanged complete images
+        id: check
+        env:
+          IMAGE: ${{ steps.source.outputs.image }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          if [ "$FORCE" != true ] && docker buildx imagetools inspect "$IMAGE" --raw > manifest.json && python3 scripts/container-images.py complete-manifest manifest.json; then
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+            echo "Both Linux architectures are already published: $IMAGE"
+          else
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-24.04
+          - architecture: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Free hosted-runner space for the CUDA preparation stack
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+      - name: Stage matching engine, pinned recipe source and notice collector
+        id: context
+        env:
+          REVISION: ${{ needs.resolve.outputs.revision }}
+          ARCHITECTURE: ${{ matrix.architecture }}
+          REPOSITORY: ${{ needs.resolve.outputs.repository }}
+          RECIPES_GIT_URL: ${{ needs.resolve.outputs.recipes_git_url }}
+          RECIPES_GIT_REVISION: ${{ needs.resolve.outputs.recipes_git_revision }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          BASE_FLAGS=()
+          if [ "$FORCE" != true ]; then BASE_FLAGS+=(--reuse-base); fi
+          python3 scripts/container-images.py context --kind prepare \
+            --revision "$REVISION" --architecture "$ARCHITECTURE" --repository "$REPOSITORY" \
+            --recipes-git-url "$RECIPES_GIT_URL" --recipes-git-revision "$RECIPES_GIT_REVISION" \
+            --destination build-context "${BASE_FLAGS[@]}"
+      - name: Compile and publish the native architecture
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: build-context
+          file: build-context/Dockerfile.sparkrun
+          platforms: linux/${{ matrix.architecture }}
+          push: true
+          build-args: ${{ steps.context.outputs.build_args }}
+          tags: ${{ needs.resolve.outputs.image }}-${{ matrix.architecture }}
+          labels: |
+            io.sparkrun.flare.build=${{ steps.context.outputs.identity }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.sparkrun.flare.upstream-revision=${{ needs.resolve.outputs.revision }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.documentation=https://github.com/${{ github.repository }}/blob/${{ github.sha }}/THIRD_PARTY_NOTICES.md
+          cache-from: type=gha,scope=flare-prepare-${{ matrix.architecture }}
+          cache-to: type=gha,mode=max,scope=flare-prepare-${{ matrix.architecture }}
+          provenance: mode=max
+          sbom: true
+      - name: Check preparation entrypoints and bundled licenses without a GPU
+        env:
+          IMAGE: ${{ needs.resolve.outputs.image }}
+          ARCHITECTURE: ${{ matrix.architecture }}
+        run: |
+          docker run --rm "$IMAGE-$ARCHITECTURE" ignition --help
+          docker run --rm "$IMAGE-$ARCHITECTURE" ignition bench --help
+          docker run --rm "$IMAGE-$ARCHITECTURE" flare --version
+          docker run --rm "$IMAGE-$ARCHITECTURE" python -c 'import torch, flare_heliopause, hyperflare_recipes, cryptography; print(torch.__version__)'
+          docker run --rm --entrypoint /bin/sh "$IMAGE-$ARCHITECTURE" -ec '
+            test -s /usr/share/doc/sparkrun-flare/THIRD_PARTY_NOTICES.md
+            test -s /usr/share/doc/sparkrun-flare/build.json
+            test -s /usr/share/doc/sparkrun-flare/python-packages.json
+            test -s /usr/share/doc/sparkrun-flare/preparation/uv.lock
+            test -s /usr/share/doc/sparkrun-flare/preparation/rust/packages.json
+            test -s /usr/share/doc/sparkrun-flare/cuda/sources.json
+            test -s /usr/share/doc/flare/third_party/rust-standard-library/version.txt
+          '
+
+  manifest:
+    needs: [resolve, build]
+    if: ${{ always() && needs.resolve.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the complete multi-architecture image
+        env:
+          IMAGE: ${{ needs.resolve.outputs.image }}
+          REPOSITORY: ${{ needs.resolve.outputs.repository }}
+          BUILT: ${{ needs.resolve.outputs.build }}
+          ENGINE_IMAGE: ${{ needs.resolve.outputs.engine_image }}
+        run: |
+          if [ "$BUILT" = true ]; then
+            docker buildx imagetools create --tag "$IMAGE" "$IMAGE-amd64" "$IMAGE-arm64"
+          fi
+          docker buildx imagetools create --tag "$ENGINE_IMAGE" "$IMAGE"
+          echo "Published $IMAGE" >> "$GITHUB_STEP_SUMMARY"

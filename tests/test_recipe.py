@@ -8,7 +8,7 @@ import pytest
 from sparkrun.plugins import Recipe, register_recipe_item
 from sparkrun.core.execution import ExecutionContext, resolve_recipe_execution, run_preparation_steps
 from sparkrun.api import RunOptions
-from sparkrun_flare.recipe import FLARE_ITEM, FLARE_STRATEGY
+from sparkrun_flare.recipe import FLARE_ITEM, FLARE_STRATEGY, build_preparation
 from sparkrun_flare.preparation import plan_preparation, execute_preparation, IGNITION_ITEM
 from sparkrun_flare.builder import image_reference, parse_build
 from test_preparation import LocalHosts, fake_tools as preparation_tools
@@ -19,8 +19,13 @@ cli_env = plugin_environment
 
 
 @pytest.fixture
-def self_recipe():
-    register_recipe_item("flare", FLARE_ITEM, owner="flare", execution_strategy=FLARE_STRATEGY)
+def self_recipe(monkeypatch):
+    from sparkrun_flare.builder import FlareBuilder
+    from sparkrun.core import bootstrap
+
+    original_builder = bootstrap.get_builder
+    monkeypatch.setattr(bootstrap, "get_builder", lambda name, v=None: FlareBuilder() if name == "flare" else original_builder(name, v))
+    register_recipe_item("flare", FLARE_ITEM, owner="flare", execution_strategy=FLARE_STRATEGY, build_preparation=build_preparation)
     register_recipe_item("ignition", IGNITION_ITEM, owner="flare")
 
     def make(world=1, flare=None, **extra):
@@ -133,6 +138,7 @@ def test_launch_freezes_one_source_commit_for_serving_and_preparation(self_recip
 
     monkeypatch.setattr(module, "_prepare_image", image)
     monkeypatch.setattr(module, "prepare_managed", package)
+    monkeypatch.setattr("sparkrun_flare.artifacts.remember", lambda *args: None)
     ctx = context(self_recipe(model="org/model"))
     _, steps = resolve_recipe_execution(ctx)
     run_preparation_steps(ctx, steps)
@@ -431,7 +437,7 @@ def test_frozen_publication_fallback_needs_no_cached_image_or_registry_lookup(se
     )
     monkeypatch.setattr("sparkrun.containers.registry.get_image_identity", lambda *a, **kw: pytest.fail("no control Docker required"))
     monkeypatch.setattr("sparkrun_flare.registry.document", lambda *a, **kw: pytest.fail("no runtime registry search"))
-    monkeypatch.setattr(module.FlareBuilder, "prepare", lambda *a, **kw: pytest.fail("no serving image build"))
+    monkeypatch.setattr("sparkrun_flare.builder.FlareBuilder.prepare", lambda *a, **kw: pytest.fail("no serving image build"))
     staged = Mock()
     monkeypatch.setattr(_compat, "stage_auxiliary_image", staged)
     image = module._prepare_image(ctx, {})

@@ -18,12 +18,25 @@ logger = logging.getLogger(__name__)
 MOUNT = "/opt/sparkrun-flare/hf"
 
 
+class PublishedUnavailable(RuntimeError):
+    """The selected publication is absent, incomplete or incompatible."""
+
+
+class PublishedNetworkFailure(RuntimeError):
+    """Acquisition failed without establishing that a core is absent."""
+
+
+def coordinates(recipe):
+    value = (recipe.plugin_item("flare") or {}).get("download", {})
+    return value.get("repository", recipe.model), value.get("revision", recipe.model_revision)
+
+
 def is_published(recipe):
     return "download" in (recipe.plugin_item("flare") or {})
 
 
 def source_key(recipe, world):
-    identity = [recipe.model, recipe.model_revision, world]
+    identity = [*coordinates(recipe), world]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
 
 
@@ -34,12 +47,15 @@ def primary_path(recipe, rank, world):
 def parse_download(value, recipe):
     if not isinstance(value, dict):
         raise ValueError("flare.download must be a mapping")
-    allowed = {"publisher_namespace", "publisher_fingerprint", "timeout", "max_workers"}
+    allowed = {"publisher_namespace", "publisher_fingerprint", "timeout", "max_workers", "repository", "revision"}
     if set(value) - allowed:
         raise ValueError("unknown flare.download settings: " + ", ".join(sorted(set(value) - allowed)))
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", recipe.model):
+    if ("repository" in value) != ("revision" in value):
+        raise ValueError("flare.download.repository and revision must appear together")
+    repository, revision = value.get("repository", recipe.model), value.get("revision", recipe.model_revision)
+    if not isinstance(repository, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", repository):
         raise ValueError("flare.download requires a Hugging Face repository ID in model")
-    if not isinstance(recipe.model_revision, str) or not re.fullmatch(r"[0-9a-f]{40}", recipe.model_revision):
+    if not ("repository" in value and revision == "main") and (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)):
         raise ValueError("flare.download requires model_revision pinned to a full lowercase HF commit SHA")
     namespace = _text(value.get("publisher_namespace"), "flare.download.publisher_namespace")
     fingerprint = value.get("publisher_fingerprint")
@@ -50,6 +66,7 @@ def parse_download(value, recipe):
         "publisher_fingerprint": fingerprint,
         "timeout": _integer(value.get("timeout", 14400), "flare.download.timeout"),
         "max_workers": _integer(value.get("max_workers", 4), "flare.download.max_workers"),
+        **({"repository": repository, "revision": revision} if "repository" in value else {}),
     }
 
 
@@ -63,7 +80,7 @@ def call(session, host, operation, settings, timeout, *, feedback=None):
         return streamed_call(session, host, operation, settings, timeout, feedback=feedback)
     result = session.execute(host, helper(operation), input_data=json.dumps(settings).encode(), timeout=timeout)
     if result.returncode:
-        raise RuntimeError(f"{host}: {result.stderr.decode(errors='replace').strip()}")
+        raise_download_error(host, result.stderr)
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
@@ -85,8 +102,17 @@ def streamed_call(session, host, operation, settings, timeout, *, feedback=None)
     except subprocess.TimeoutExpired as error:
         raise TimeoutError(f"{host}: Flare {operation} exceeded {timeout}s") from error
     if result.returncode:
-        raise RuntimeError(f"{host}: {result.stderr.decode(errors='replace').strip()}")
+        raise_download_error(host, result.stderr)
     return json.loads(result.stdout) if result.stdout.strip() else None
+
+
+def raise_download_error(host, stderr):
+    message = stderr.decode(errors="replace").strip()
+    if "SPARKRUN_FLARE_UNAVAILABLE " in message:
+        raise PublishedUnavailable(f"{host}: {message}")
+    if "SPARKRUN_FLARE_NETWORK " in message:
+        raise PublishedNetworkFailure(f"{host}: {message}")
+    raise RuntimeError(f"{host}: {message}")
 
 
 def relay(session, head, peer, source, destination, name, timeout, *, feedback=None):
@@ -136,7 +162,7 @@ def relay(session, head, peer, source, destination, name, timeout, *, feedback=N
         for thread in readers:
             thread.join()
         if any(codes):
-            raise RuntimeError(f"{peer}: rank relay failed: " + b"".join(errors).decode(errors="replace"))
+            raise_download_error(peer, b"rank relay failed: " + b"".join(errors))
         feedback.progress(f"{peer}: received {name} through {head}", stage="relay", status="succeeded")
     finally:
         producer.close()
@@ -230,6 +256,8 @@ def prepare_published(context, facts, image):
             seeded.append(host)
             call(session, host, "setup", {**item, "token": token}, timeout)
         metadata = call(session, hosts[0], "metadata", settings[hosts[0]], timeout, feedback=feedback)
+        from .resolution import require_capacity
+        require_capacity(recipe, metadata["plans"], {host: facts[host] for host in hosts})
         from .publisher_trust import authorize
 
         authorize(context, options, metadata["plans"][0], explicit=approve)
@@ -251,11 +279,12 @@ def prepare_published(context, facts, image):
         results = _parallel(session, hosts, lambda host, rank: call(session, host, "download", settings[host], timeout, feedback=feedback))
         for host, result in results.items():
             if host == hosts[0] and result["missing"]:
-                raise RuntimeError(f"{host}: required rank payloads are not cached and HF is unreachable")
+                raise PublishedNetworkFailure(f"{host}: required rank payloads are not cached and HF is unreachable")
             for name in result["missing"]:
                 feedback.progress(f"{host}: relay missing rank payload {name} through {hosts[0]}", stage="relay", host=host)
                 relay(session, hosts[0], host, settings[hosts[0]], settings[host], name, timeout, feedback=feedback)
         verify_and_accept(session, hosts, settings, metadata["plans"][0], timeout, feedback)
+        state.update(download_settings=settings, download_metadata=metadata)
         return state
     except BaseException as error:
         if expired.is_set():

@@ -18,10 +18,10 @@ def _load_command():
 def register(v):
     from sparkrun.plugins import register_cli_command, register_recipe_item
     from .preparation import IGNITION_ITEM
-    from .recipe import FLARE_ITEM, FLARE_STRATEGY
+    from .recipe import FLARE_ITEM, FLARE_STRATEGY, build_preparation
 
     register_recipe_item("ignition", IGNITION_ITEM, owner="flare")
-    register_recipe_item("flare", FLARE_ITEM, owner="flare", execution_strategy=FLARE_STRATEGY)
+    register_recipe_item("flare", FLARE_ITEM, owner="flare", execution_strategy=FLARE_STRATEGY, build_preparation=build_preparation)
     register_cli_command(_load_command, name="flare")
 
 

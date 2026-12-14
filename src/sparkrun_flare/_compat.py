@@ -2,6 +2,7 @@
 
 from sparkrun.orchestration.executors.docker import DockerExecutor
 from sparkrun.api._resolve import resolve_cluster, scope_operation
+from sparkrun.api._resolve import resolve_recipe as resolve_recipe
 
 
 def stop_ranked(executor, hosts, cluster_id, config, dry_run, *, solo=False):
@@ -288,6 +289,11 @@ def prepare_runtime_activation(context, state):
 
     execution = context.execution
     options, plan = execution.options, execution.plan
+    selected_recipe = state.get("runtime_recipe", plan.recipe)
+    selected_overrides = {**(options.overrides or {}), "port": context.serve_port}
+    if state.get("managed"):
+        for key in ("dangerously_approve_key", "dangerously_accept_publisher"):
+            selected_overrides[key] = None
     scoped, ssh = scope_operation(plan.cluster, sctx=execution.sctx, prepare=False)
     runtime = copy.copy(plan.runtime)
     executors = {}
@@ -338,9 +344,11 @@ def prepare_runtime_activation(context, state):
     kwargs = dict(
         hosts=list(context.hosts),
         image=context.container_image,
-        serve_command=context.serve_command,
-        recipe=plan.recipe,
-        overrides={**(options.overrides or {}), "port": context.serve_port},
+        serve_command=("" if len(context.hosts) > 1 else runtime.generate_command(selected_recipe, selected_overrides, False))
+        if selected_recipe is not plan.recipe
+        else context.serve_command,
+        recipe=selected_recipe,
+        overrides={**selected_overrides, "port": context.serve_port},
         cluster_id=context.cluster_id,
         executor=executor,
         config=scoped.config,
@@ -377,3 +385,42 @@ def published_cache_dirs(context, ssh):
         host: resolve_effective_cache_dir(explicit, [host], ssh, scoped.config, dry_run=context.options.dry_run)
         for host in context.plan.host_list
     }
+
+
+def build_flare_image(context, settings):
+    """Use Sparkrun's registered builder dispatch for each lifecycle image role."""
+    import copy
+    import logging
+    from sparkrun.core.image_preparation import prepare_images
+    from sparkrun.plugins import get_feedback
+    from .runtime import FlareRuntime
+
+    scoped, ssh = scope_operation(context.plan.cluster, sctx=context.sctx, prepare=False)
+    recipe = copy.deepcopy(context.plan.recipe)
+    recipe.builder = "flare"
+    recipe.containers = []
+    cluster = context.plan.cluster
+    prepared = prepare_images(
+        recipe,
+        getattr(context.plan, "runtime", None) or FlareRuntime(),
+        list(context.plan.host_list),
+        config=scoped.config,
+        v=getattr(context.sctx, "variables", None),
+        cluster=cluster if hasattr(cluster, "hosts") else None,
+        dry_run=context.options.dry_run,
+        transfer_mode=context.options.transfer_mode or "auto",
+        ssh_kwargs=ssh,
+        builder_context={
+            "build_settings": {key: value for key, value in settings.items() if not key.startswith("_")},
+            "offline": bool(context.plan.offline and context.plan.offline.offline),
+            "require_capacity_metadata": (
+                "download" in (recipe.plugin_item("flare") or {})
+                and "prepare" in (recipe.plugin_item("flare") or {})
+                and (context.options.strategy_options or {}).get("flare_source", "auto") in {"auto", "published"}
+            ),
+            "feedback": get_feedback("flare", sctx=context.sctx, logger=logging.getLogger(__name__)),
+        },
+    )
+    if not prepared.head_image:
+        raise RuntimeError("Flare builder did not produce a container image")
+    return prepared.head_image

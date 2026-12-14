@@ -149,7 +149,9 @@ def request(settings, name, *, method="GET", offset=0, metadata=False):
     except HTTPError as error:
         if error.code == 404:
             raise HubFileNotFound(f"HF HTTP 404 for {name}") from None
-        if error.code in (401, 403, 408, 429) or error.code >= 500:
+        if error.code in (401, 403):
+            raise RuntimeError(f"HF authorization denied: HTTP {error.code} for {name}") from None
+        if error.code in (408, 429) or error.code >= 500:
             raise NetworkFailure(f"HF HTTP {error.code} for {name}") from None
         raise RuntimeError(f"HF HTTP {error.code} for {name}") from None
     except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
@@ -544,6 +546,12 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except HubFileNotFound as error:
+        print("SPARKRUN_FLARE_UNAVAILABLE " + str(error), file=sys.stderr)
+        sys.exit(1)
+    except NetworkFailure as error:
+        print("SPARKRUN_FLARE_NETWORK " + str(error), file=sys.stderr)
+        sys.exit(1)
     except Exception as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)

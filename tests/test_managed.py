@@ -99,7 +99,7 @@ sys.exit(subprocess.call(argv))
         build_calls.append(kwargs["builder_context"])
         return "prep:test"
 
-    monkeypatch.setattr(managed.FlareBuilder, "prepare", build)
+    monkeypatch.setattr("sparkrun_flare.builder.FlareBuilder.prepare", build)
 
     def factory(*args, **kwargs):
         return Hosts(events)
@@ -385,7 +385,7 @@ def test_preparation_image_change_reexports_with_same_serving_image(managed_fixt
     setup, events, docker_events, _ = managed_fixture
     context, facts = setup()
     first = managed.prepare_managed(context, facts, "serve:test")
-    monkeypatch.setattr(managed.FlareBuilder, "prepare", lambda *args, **kwargs: "prep:changed")
+    monkeypatch.setattr("sparkrun_flare.builder.FlareBuilder.prepare", lambda *args, **kwargs: "prep:changed")
     second = managed.prepare_managed(context, facts, "serve:test")
     assert first["key"] != second["key"]
     invocations = [json.loads(line) for line in docker_events.read_text().splitlines()]

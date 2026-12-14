@@ -9,9 +9,9 @@ import secrets
 import threading
 import uuid
 
-from sparkrun.plugins import open_cluster_host_session, get_feedback
+from sparkrun.plugins import open_cluster_host_session
 from .preparation import _parallel, execute_preparation, plan_preparation
-from .builder import FlareBuilder, build_settings
+from .builder import build_settings
 
 logger = logging.getLogger(__name__)
 ROOT = "/sparkrun-flare"
@@ -104,13 +104,14 @@ def artifact_key(recipe, facts, image, *, preparation_image, hosts=None, overrid
 class ManagedSession:
     """Map logical cache paths per host and own every temporary Docker container."""
 
-    def __init__(self, session, cluster, ssh, facts, image, key, world):
+    def __init__(self, session, cluster, ssh, facts, image, key, world, *, env=None):
         self.session, self.cluster, self.ssh = session, cluster, ssh
         self.facts, self.image, self.key, self.world = facts, image, key, world
         self.containers = []
         self.seeded_hosts = set()
         self.lock = threading.Lock()
         self.closed = False
+        self.env = dict(env or {})
 
     def mapped(self, host, value):
         if isinstance(value, dict):
@@ -160,6 +161,8 @@ class ManagedSession:
             command += ["--gpus", "device=0", "--ulimit", "memlock=-1:-1", "--shm-size", "8g"]
             if self.world > 1:
                 command += ["--device", "/dev/infiniband"]
+        for key, value in sorted(self.env.items()):
+            command += ["--env", key + "=" + value]
         return [*command, self.image, *argv]
 
     def acquire(self):
@@ -235,25 +238,23 @@ def prepare_managed(context, facts, image, *, source_settings=None):
     from sparkrun.plugins import resolve_hf_token
 
     recipe = context.plan.recipe
-    options = recipe.plugin_item("flare")["prepare"]
+    options = dict(recipe.plugin_item("flare")["prepare"])
+    if context.options.strategy_options.get("flare_timeout") is not None:
+        options["timeout"] = context.options.strategy_options["flare_timeout"]
     hosts = tuple(context.plan.host_list)
-    scoped, ssh = scope_operation(context.plan.cluster, sctx=context.sctx, prepare=False)
+    _, ssh = scope_operation(context.plan.cluster, sctx=context.sctx, prepare=False)
     platform = facts[hosts[0]]["platform"]
     build = {**(source_settings or build_settings(recipe)), "platform": platform, "kind": "prepare"}
     offline = bool(context.plan.offline and context.plan.offline.offline)
-    prep_image = FlareBuilder().prepare(
-        "",
-        recipe,
-        list(hosts),
-        config=scoped.config,
-        ssh_kwargs=ssh,
-        transfer_mode=context.options.transfer_mode or "auto",
-        dry_run=context.options.dry_run,
-        builder_context={"offline": offline, "build_settings": build, "feedback": get_feedback("flare", sctx=context.sctx, logger=logger)},
-    )
+    from ._compat import build_flare_image
+
+    prep_image = build_flare_image(context, build)
     stage_auxiliary_image(context, prep_image)
     key = artifact_key(recipe, facts, image, preparation_image=prep_image, hosts=hosts, overrides=context.options.overrides)
-    state = {"managed": True, "facts": facts, "key": key, "image": image}
+    state = {"managed": True, "facts": facts, "key": key, "image": image, "preparation_image": prep_image}
+    if (context.options.strategy_options or {}).get("flare_rebuild"):
+        key = uuid.uuid4().hex
+        state["key"] = key
     head_address = preparation_address(context, ssh) if len(hosts) > 1 else None
     if context.options.dry_run:
         logger.info(
@@ -265,6 +266,10 @@ def prepare_managed(context, facts, image, *, source_settings=None):
         )
         if head_address:
             logger.info("Ignition export/join rendezvous: %s:%s (automatically discovered)", head_address, options.get("port") or 29630)
+        if options.get("checkpoint_config"):
+            logger.info("Ignition derived checkpoint config: %s", json.dumps(options["checkpoint_config"], sort_keys=True))
+        if options.get("env"):
+            logger.info("Ignition preparation environment names: %s", ", ".join(sorted(options["env"])))
         if len(hosts) > 1:
             for rank, host in enumerate(hosts):
                 logger.info(
@@ -276,7 +281,7 @@ def prepare_managed(context, facts, image, *, source_settings=None):
                 )
         return state
     base = open_cluster_host_session(context.plan.cluster, ssh_kwargs=ssh)
-    session = ManagedSession(base, context.plan.cluster, ssh, facts, prep_image, key, len(hosts))
+    session = ManagedSession(base, context.plan.cluster, ssh, facts, prep_image, key, len(hosts), env=options.get("env"))
     try:
         session.acquire()
         token = secrets.token_hex(32)
@@ -310,9 +315,11 @@ def prepare_managed(context, facts, image, *, source_settings=None):
         capture.model = ROOT + "/packages/" + key
         capture.model_revision = None
         capture.container = image
-        ignition = {k: v for k, v in options.items() if k not in {"timeout", "port", "rendezvous"}}
+        ignition = {k: v for k, v in options.items() if k not in {"timeout", "port", "rendezvous", "checkpoint_config", "env"}}
+        source = recipe.model + ("@" + recipe.model_revision if recipe.model_revision else "")
+        checkpoint = ROOT + "/checkpoints/" + key if options.get("checkpoint_config") else None
         ignition.update(
-            model=recipe.model + ("@" + recipe.model_revision if recipe.model_revision else ""),
+            model=checkpoint or source,
             executable="ignition",
             flare_executable="flare",
             config=config,
@@ -334,7 +341,14 @@ def prepare_managed(context, facts, image, *, source_settings=None):
             logger.info("Ensuring the pinned HF checkpoint is cached on preparation head %s", hosts[0])
             command = session.docker(
                 hosts[0],
-                ["python", "-c", files("sparkrun_flare").joinpath("_checkpoint.py").read_text(), config, ignition["model"]],
+                [
+                    "python",
+                    "-c",
+                    files("sparkrun_flare").joinpath("_checkpoint.py").read_text(),
+                    config,
+                    source,
+                    json.dumps({"target": checkpoint, "config": options.get("checkpoint_config", {})}),
+                ],
             )
             result = base.execute(hosts[0], command, timeout=options["timeout"])
             if result.returncode:

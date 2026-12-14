@@ -21,7 +21,14 @@ on:
       - src/sparkrun_flare/_image.py
       - src/sparkrun_flare/_build_host.py
       - src/sparkrun_flare/Serve.Dockerfile
+      - src/sparkrun_flare/ServeOverlay.Dockerfile
+      - src/sparkrun_flare/_serving_policy.py
       - src/sparkrun_flare/core.rs
+      - src/sparkrun_flare/_container_notices.py
+      - src/sparkrun_flare/container/**
+      - LICENSE
+      - NOTICE
+      - THIRD_PARTY_NOTICES.md
 
 permissions:
   contents: read
@@ -41,6 +48,7 @@ jobs:
       revision: ${{ steps.source.outputs.revision }}
       image: ${{ steps.source.outputs.image }}
       repository: ${{ steps.source.outputs.repository }}
+      engine_image: ${{ steps.source.outputs.engine_image }}
       build: ${{ steps.check.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -102,7 +110,12 @@ jobs:
           REVISION: ${{ needs.resolve.outputs.revision }}
           ARCHITECTURE: ${{ matrix.architecture }}
           REPOSITORY: ${{ needs.resolve.outputs.repository }}
-        run: python3 scripts/container-images.py context --revision "$REVISION" --architecture "$ARCHITECTURE" --repository "$REPOSITORY" --destination build-context
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          BASE_FLAGS=()
+          if [ "$FORCE" != true ]; then BASE_FLAGS+=(--reuse-base); fi
+          python3 scripts/container-images.py context --revision "$REVISION" --architecture "$ARCHITECTURE" \
+            --repository "$REPOSITORY" --destination build-context "${BASE_FLAGS[@]}"
       - name: Compile and publish the native architecture
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -110,19 +123,29 @@ jobs:
           file: build-context/Dockerfile.sparkrun
           platforms: linux/${{ matrix.architecture }}
           push: true
+          build-args: ${{ steps.context.outputs.build_args }}
           tags: ${{ needs.resolve.outputs.image }}-${{ matrix.architecture }}
           labels: |
             io.sparkrun.flare.build=${{ steps.context.outputs.identity }}
-            org.opencontainers.image.revision=${{ needs.resolve.outputs.revision }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.sparkrun.flare.upstream-revision=${{ needs.resolve.outputs.revision }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.documentation=https://github.com/${{ github.repository }}/blob/${{ github.sha }}/THIRD_PARTY_NOTICES.md
           cache-from: type=gha,scope=flare-${{ matrix.architecture }}
           cache-to: type=gha,mode=max,scope=flare-${{ matrix.architecture }}
           provenance: mode=max
+          sbom: true
       - name: Check the serving CLI and CPU metadata helper
         env:
           IMAGE: ${{ needs.resolve.outputs.image }}
           ARCHITECTURE: ${{ matrix.architecture }}
+          BASE_IMAGE: ${{ steps.context.outputs.base_image }}
         run: |
+          if [ -n "$BASE_IMAGE" ]; then
+            BEFORE=$(docker run --rm --network none --entrypoint sha256sum "$BASE_IMAGE" /usr/local/bin/flare)
+            AFTER=$(docker run --rm --network none --entrypoint sha256sum "$IMAGE-$ARCHITECTURE" /usr/local/bin/flare)
+            test "$BEFORE" = "$AFTER"
+          fi
           docker run --rm "$IMAGE-$ARCHITECTURE" run --help > flare-run-help.txt
           grep -F -- '--prestaged' flare-run-help.txt
           if docker run --rm --entrypoint sparkrun-flare-core "$IMAGE-$ARCHITECTURE" > helper.log 2>&1; then
@@ -130,6 +153,13 @@ jobs:
             exit 1
           fi
           grep -F 'usage: sparkrun-flare-core plan|verify|accept' helper.log
+          docker run --rm --entrypoint /bin/sh "$IMAGE-$ARCHITECTURE" -ec '
+            test -s /usr/share/doc/sparkrun-flare/THIRD_PARTY_NOTICES.md
+            test -s /usr/share/doc/sparkrun-flare/build.json
+            test -s /usr/share/doc/sparkrun-flare/system-packages.tsv
+            test -s /usr/share/doc/flare/third_party/rust/packages.json
+            test -s /usr/share/doc/flare/third_party/rust-standard-library/version.txt
+          '
 
   manifest:
     needs: [resolve, build]
@@ -153,10 +183,12 @@ jobs:
           REVISION: ${{ needs.resolve.outputs.revision }}
           UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
           BUILT: ${{ needs.resolve.outputs.build }}
+          ENGINE_IMAGE: ${{ needs.resolve.outputs.engine_image }}
         run: |
           if [ "$BUILT" = true ]; then
             docker buildx imagetools create --tag "$IMAGE" "$IMAGE-amd64" "$IMAGE-arm64"
           fi
+          docker buildx imagetools create --tag "$ENGINE_IMAGE" "$IMAGE"
           if [ "$UPSTREAM_REF" = main ]; then
             docker buildx imagetools create --tag "$REPOSITORY:latest" --tag "$REPOSITORY:upstream-$REVISION" "$IMAGE"
           fi

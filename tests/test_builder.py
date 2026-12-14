@@ -58,19 +58,32 @@ if args[0] == 'info':
     if os.environ.get('FAKE_DOCKER_DAEMON_DOWN'): sys.exit('daemon unavailable')
     print('linux')
 elif args[:2] == ['image', 'inspect']:
-    if args[2] not in state['images']: sys.exit('Error: No such image: ' + args[2])
-    print(json.dumps([state['images'][args[2]]]))
+    row = state['images'].get(args[2]) or next((row for row in state['images'].values() if row['Id'] == args[2]), None)
+    if row is None: sys.exit('Error: No such image: ' + args[2])
+    print(json.dumps([row]))
+elif args[:2] == ['image', 'ls']:
+    print('\\n'.join(dict.fromkeys(row['Id'] for row in state['images'].values())))
 elif args[0] == 'pull':
     state.setdefault('pulls', []).append(args)
     row = state.get('registry', {{}}).get(args[-1])
     if row is not None: state['images'][args[-1]] = row
     save()
     if row is None: sys.exit('manifest unknown')
+elif args[0] == 'run':
+    image = args[args.index('--entrypoint')+2]
+    row = state['images'].get(image) or next(row for row in state['images'].values() if row['Id'] == image)
+    print(row.get('engine_digest', 'a'*64) + '  /usr/local/bin/flare')
 elif args[0] == 'build':
     if '--network' not in args or args[args.index('--network')+1] != 'host':
         sys.exit('Docker bridge is unavailable; host build networking required')
     if os.environ.get('FAKE_DOCKER_FAIL'): sys.exit('injected compilation failure')
-    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+    overlay = any(arg.startswith('BASE_IMAGE=') for arg in args)
+    labels = dict(args[i+1].split('=', 1) for i, arg in enumerate(args) if arg == '--label')
+    head = json.loads(labels['io.sparkrun.flare.build'])['git_revision'] if overlay else subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+    state.setdefault('attempts', []).append('overlay' if overlay else 'full')
+    if overlay and os.environ.get('FAKE_DOCKER_OVERLAY_FAIL'):
+        save()
+        sys.exit('injected recipe-only build failure')
     state['builds'].append(head)
     recipes = Path('sparkrun-recipes')
     if recipes.exists():
@@ -153,7 +166,7 @@ def test_prebuilt_cache_miss_reports_source_build_fallback(build_fixture, capsys
     settings, path, _ = build_fixture
     settings["prebuilt_image"] = "ghcr.io/spark-arena/sparkrun-flare:git-unpublished"
     assert _build_host.build(settings)["message"].startswith("Built")
-    assert "Matching prebuilt image is unavailable" in capsys.readouterr().err
+    assert "checking compatible engines before a full build" in capsys.readouterr().err
     assert json.loads(path.read_text())["builds"] == [settings["git_revision"]]
 
 
@@ -200,6 +213,70 @@ def test_explicit_source_pin_does_not_query_latest(monkeypatch):
     monkeypatch.setattr(registry, "latest", lambda settings: pytest.fail("explicit SHA must not query latest"))
     settings = parse_build({"platform": "linux/arm64", "git_revision": "a" * 40})
     assert builder.resolve_build_source(settings) == settings
+
+
+def test_preparation_tracks_recipe_main_at_an_exact_commit_and_reuses_it_offline(build_fixture, tmp_path, monkeypatch):
+    from sparkrun_flare.builder import resolve_build_source
+
+    settings, _, _ = build_fixture
+    assert parse_build({})["recipes_git_url"] == "https://github.com/local-inference-lab/hyperflare-recipes.git"
+    assert parse_build({})["recipes_git_revision"] == "main"
+    settings = {**settings, "kind": "prepare", "recipes_git_revision": "main"}
+    first = resolve_build_source(settings, cache_dir=tmp_path)
+    recipes = Path(settings["recipes_git_url"])
+    assert first["recipes_git_revision"] == git(recipes, "rev-parse", "main").strip()
+    commit(recipes, "new recipe main")
+    second = resolve_build_source(settings, cache_dir=tmp_path)
+    assert first["recipes_git_revision"] != second["recipes_git_revision"]
+    assert image_reference(first) != image_reference(second)
+    monkeypatch.setattr("sparkrun_flare.builder.subprocess.run", lambda *args, **kwargs: pytest.fail("offline must not contact Git"))
+    assert resolve_build_source(settings, cache_dir=tmp_path, offline=True) == second
+    assert settings["recipes_git_revision"] == "main"
+
+
+def test_unresolved_recipe_main_is_not_used_offline_and_dry_run_does_not_resolve(tmp_path, monkeypatch):
+    from sparkrun_flare.builder import resolve_build_source
+
+    settings = {**parse_build({"git_revision": "a" * 40}), "kind": "prepare"}
+    monkeypatch.setattr("sparkrun_flare.builder.subprocess.run", lambda *args, **kwargs: pytest.fail("must not contact Git"))
+    assert resolve_build_source(settings, cache_dir=tmp_path, dry_run=True) == settings
+    with pytest.raises(RuntimeError, match="offline: no resolved recipe main"):
+        resolve_build_source(settings, cache_dir=tmp_path, offline=True)
+
+
+def test_preparation_builder_never_pulls_the_serving_image_digest(self_recipe, monkeypatch):
+    from sparkrun_flare import _compat
+    from sparkrun.transports.session import HostCommandResult
+    from sparkrun_flare._image import PREPARE_IMAGE_REPOSITORY
+
+    received = []
+
+    class Session:
+        def execute(self, host, argv, **kwargs):
+            payload = json.loads(argv[-1])
+            received.append(payload)
+            return HostCommandResult(
+                host, 0, stdout=json.dumps({"image": payload["image"], "message": "built", "git_revision": "a" * 40}).encode()
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(_compat, "build_session", lambda ssh: Session())
+    recipe = self_recipe(flare={"build": {"platform": "linux/arm64", "git_revision": "a" * 40, "recipes_git_revision": "b" * 40}})
+    FlareBuilder().prepare(
+        "",
+        recipe,
+        ["head"],
+        builder_context={
+            "build_settings": {
+                "kind": "prepare",
+                "prebuilt_image": "ghcr.io/spark-arena/sparkrun-flare@sha256:" + "c" * 64,
+            }
+        },
+    )
+    assert received[0]["prebuilt_image"].startswith(PREPARE_IMAGE_REPOSITORY + ":git-")
+    assert received[0]["identity"]["recipes_git_revision"] == "b" * 40
 
 
 def test_concurrent_builds_publish_once(build_fixture):
@@ -401,6 +478,36 @@ def test_host_build_uses_bundled_dockerfile(build_fixture, kind):
     assert (source / "Dockerfile").read_text() == "FROM scratch\n"
 
 
+@pytest.mark.parametrize("overlay_failure", [False, True])
+def test_recipe_only_derivation_reuses_engine_and_retries_full_build_on_failure(build_fixture, monkeypatch, overlay_failure):
+    from sparkrun_flare._image import container_assets
+    from sparkrun_flare.builder import dockerfile_contents
+
+    settings, path, source = build_fixture
+    settings = {**settings, "kind": "prepare", "container_assets": container_assets(kind="prepare")}
+    settings.update(identity=build_identity(settings), image=image_reference(settings), dockerfile=dockerfile_contents(settings))
+    _build_host.build(settings)
+    base_tag = settings["image"]
+    recipes = Path(settings["recipes_git_url"])
+    (recipes / "catalog.txt").write_text("new recipe catalog")
+    revision = commit(recipes, "recipe-only update")
+    settings["recipes_git_revision"] = revision
+    settings.update(identity=build_identity(settings), image=image_reference(settings))
+    if overlay_failure:
+        monkeypatch.setenv("FAKE_DOCKER_OVERLAY_FAIL", "1")
+    else:
+        # No engine source is available: success proves derivation did not
+        # checkout/recompile the engine to update only the recipe catalog.
+        source.rename(source.with_name("engine-unavailable"))
+    result = _build_host.build(settings)
+    state = json.loads(path.read_text())
+    assert result["image"] == settings["image"]
+    assert state["attempts"] == (["full", "overlay", "full"] if overlay_failure else ["full", "overlay"])
+    assert state["recipes"][-1] == revision
+    assert set(state["images"]) == {base_tag, settings["image"]}
+    assert "uv sync" in state["dockerfiles"][-1]
+
+
 @pytest.mark.parametrize("key", ["recipes_git_url", "recipes_git_revision"])
 def test_recipe_source_changes_only_preparation_image(key):
     settings = parse_build({"platform": "linux/arm64"})
@@ -414,7 +521,7 @@ def test_recipe_source_changes_only_preparation_image(key):
     [
         {"recipes_git_url": "-invalid"},
         {"recipes_git_url": ""},
-        {"recipes_git_revision": "main"},
+        {"recipes_git_revision": "unresolved-branch"},
         {"recipes_git_revision": "a" * 39},
     ],
 )

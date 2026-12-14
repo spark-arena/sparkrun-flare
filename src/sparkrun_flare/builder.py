@@ -10,14 +10,20 @@ import subprocess
 
 from sparkrun.plugins import BuilderPlugin, get_feedback
 from .feedback import host_command
-from ._image import DEFAULT_GIT_URL, definition, published_reference
+from ._image import (
+    DEFAULT_GIT_URL,
+    DEFAULT_RECIPES_GIT_URL,
+    DEFAULT_RECIPES_GIT_REVISION,
+    container_assets,
+    definition,
+    published_reference,
+    preparation_base_reference,
+    serving_base_reference,
+)
 from .runtime import _integer, _text
 
 logger = logging.getLogger(__name__)
 DEFAULT_GIT_REVISION = "main"
-
-DEFAULT_RECIPES_GIT_URL = "https://github.com/local-inference-lab/hyperflare-recipes.git"
-DEFAULT_RECIPES_GIT_REVISION = "97c88117c32697b88a1b1eb09415e4a130d33e98"
 
 
 def parse_build(value):
@@ -40,10 +46,8 @@ def parse_build(value):
         if source.startswith("-"):
             raise ValueError(f"flare.build.{prefix}git_url cannot start with '-'")
         revision = result[prefix + "git_revision"]
-        if not (prefix == "" and revision == "main") and (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)):
-            raise ValueError(
-                f"flare.build.{prefix}git_revision must be a full lowercase Git commit SHA" + (" or 'main'" if not prefix else "")
-            )
+        if revision != "main" and (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)):
+            raise ValueError(f"flare.build.{prefix}git_revision must be a full lowercase Git commit SHA or 'main'")
     if result["platform"] not in ("auto", "linux/arm64", "linux/amd64"):
         raise ValueError("flare.build.platform must be auto, linux/arm64 or linux/amd64")
     result["timeout"] = _integer(result["timeout"], "flare.build.timeout")
@@ -56,6 +60,10 @@ def build_settings(recipe):
 
 def resolve_build_source(settings, *, cache_dir=None, offline=False, dry_run=False, feedback=None):
     """Resolve main once to an immutable commit; offline runs reuse that resolution."""
+    # Recipe sources affect preparation only. Resolve them even when the engine
+    # was already pinned by serving-image selection, and persist for offline use.
+    if settings.get("kind") == "prepare" and settings["recipes_git_revision"] == "main" and not dry_run:
+        settings = _resolve_recipe_source(settings, cache_dir=cache_dir, offline=offline, feedback=feedback)
     if settings["git_revision"] != "main" or dry_run:
         return dict(settings)
     root = Path(cache_dir) if cache_dir else Path.home() / ".cache" / "sparkrun"
@@ -88,7 +96,7 @@ def resolve_build_source(settings, *, cache_dir=None, offline=False, dry_run=Fal
                     "git_url": settings["git_url"],
                     "ref": "main",
                     "revision": published["git_revision"],
-                    "prebuilt_image": published["prebuilt_image"],
+                    **{key: value for key, value in published.items() if key != "git_revision"},
                 }
                 return _save_resolution(settings, resolved, path, feedback)
         feedback.progress("Flare: resolving main to an exact commit", stage="source_resolve")
@@ -128,8 +136,52 @@ def resolve_build_source(settings, *, cache_dir=None, offline=False, dry_run=Fal
     return {
         **settings,
         "git_revision": resolved["revision"],
-        **({"prebuilt_image": resolved["prebuilt_image"]} if resolved.get("prebuilt_image") else {}),
+        **{key: resolved[key] for key in ("prebuilt_image", "serving_base_image", "serving_base_identity") if resolved.get(key)},
     }
+
+
+def _resolve_recipe_source(settings, *, cache_dir, offline, feedback):
+    from sparkrun.utils.fs import atomic_private_write
+
+    root = Path(cache_dir) if cache_dir else Path.home() / ".cache" / "sparkrun"
+    url = settings["recipes_git_url"]
+    path = root / "flare" / ("recipes-source-" + hashlib.sha256(url.encode()).hexdigest()[:24] + ".json")
+    if offline:
+        try:
+            resolved = json.loads(path.read_text())
+        except (OSError, ValueError) as error:
+            raise RuntimeError(
+                "offline: no resolved recipe main commit is cached; resolve online once or pin flare.build.recipes_git_revision"
+            ) from error
+    else:
+        feedback = feedback or get_feedback("flare", logger=logger)
+        feedback.progress("Flare: resolving recipe main to an exact commit", stage="recipes_resolve")
+        try:
+            with feedback.heartbeat("Resolving Flare recipe main", interval=10):
+                result = subprocess.run(
+                    ["git", "-c", "protocol.ext.allow=never", "ls-remote", "--exit-code", url, "refs/heads/main"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=True,
+                )
+            refs = dict(line.split()[::-1] for line in result.stdout.splitlines())
+            resolved = {"git_url": url, "ref": "main", "revision": refs.get("refs/heads/main")}
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise RuntimeError(
+                "Cannot resolve recipe main; retry online, use --offline with a cached commit, or pin flare.build.recipes_git_revision"
+            ) from error
+    if (
+        not isinstance(resolved, dict)
+        or resolved.get("git_url") != url
+        or resolved.get("ref") != "main"
+        or not re.fullmatch(r"[0-9a-f]{40}", str(resolved.get("revision", "")))
+    ):
+        raise ValueError("cached or resolved recipe main reference has no valid commit SHA")
+    if not offline:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_private_write(path, json.dumps(resolved))
+    return {**settings, "recipes_git_revision": resolved["revision"]}
 
 
 def _save_resolution(settings, resolved, path, feedback):
@@ -138,7 +190,11 @@ def _save_resolution(settings, resolved, path, feedback):
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_private_write(path, json.dumps(resolved))
     feedback.progress("Flare: latest published serving image uses Git " + resolved["revision"], stage="image_resolve", status="succeeded")
-    return {**settings, "git_revision": resolved["revision"], "prebuilt_image": resolved["prebuilt_image"]}
+    return {
+        **settings,
+        "git_revision": resolved["revision"],
+        **{key: resolved[key] for key in ("prebuilt_image", "serving_base_image", "serving_base_identity") if resolved.get(key)},
+    }
 
 
 def dockerfile_contents(settings):
@@ -147,8 +203,6 @@ def dockerfile_contents(settings):
 
 
 def native_assets(settings):
-    if settings.get("kind") == "prepare":
-        return {}
     return {name: files("sparkrun_flare").joinpath(name).read_text() for name in ("core.rs",)}
 
 
@@ -163,19 +217,23 @@ def image_reference(settings):
 
 class FlareBuilder(BuilderPlugin):
     builder_name = "flare"
-    transforms_image = False
+    transforms_image = True
 
     def pull_ref(self, image, recipe, config=None):
         return image if recipe.container else None
 
     def prepare(self, image, recipe, hosts, config=None, dry_run=False, transfer_mode="local", ssh_kwargs=None, builder_context=None):
         # An explicit container is authoritative, even if it cannot be pulled.
-        if recipe.container and (builder_context or {}).get("build_settings", {}).get("kind") != "prepare":
+        if (
+            recipe.container
+            and not (builder_context or {}).get("managed_image")
+            and (builder_context or {}).get("build_settings", {}).get("kind") != "prepare"
+        ):
             return image
         from ._compat import build_session, resolve_build_host
 
         feedback = (builder_context or {}).get("feedback") or get_feedback("flare", logger=logger)
-        if recipe.builder_config:
+        if set(recipe.builder_config or {}) - {"rebuild"}:
             raise ValueError("use flare.build instead of builder_config")
         settings = build_settings(recipe)
         settings = {**settings, **(builder_context or {}).get("build_settings", {})}
@@ -207,9 +265,24 @@ class FlareBuilder(BuilderPlugin):
             "offline": bool((builder_context or {}).get("offline")),
             "dockerfile": dockerfile_contents(settings),
             "native_assets": native_assets(settings),
+            "container_assets": container_assets(kind=settings.get("kind", "serve")),
         }
         exact = published_reference(payload["identity"])
-        payload["prebuilt_image"] = (settings.get("prebuilt_image") or exact) if exact else None
+        # source_settings may carry the serving image's digest into managed
+        # preparation. Its image is selected from a separate repository/identity.
+        payload["prebuilt_image"] = (
+            exact if settings.get("kind") == "prepare" else (settings.get("prebuilt_image") or exact) if exact else None
+        )
+        payload["preparation_base"] = preparation_base_reference(payload["identity"])
+        payload["serving_base"] = serving_base_reference(payload["identity"])
+        payload["serving_upstream"] = (
+            "ghcr.io/spark-arena/sparkrun-flare:upstream-" + settings["git_revision"] if payload["serving_base"] else None
+        )
+        payload["rebuild"] = bool((recipe.builder_config or {}).get("rebuild"))
+        item = recipe.plugin_item("flare") or {}
+        payload["reuse_compatible_engine"] = settings.get("kind", "serve") == "serve" and not (builder_context or {}).get(
+            "require_capacity_metadata", "download" in item and "prepare" in item
+        )
         feedback.report(
             "Flare build identity: " + reference,
             level="debug",

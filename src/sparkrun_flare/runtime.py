@@ -224,7 +224,7 @@ class FlareRuntime(RuntimePlugin):
         config = recipe.build_config_chain(overrides)
         if not recipe.container and recipe.plugin_item("flare") is None and recipe.builder != "flare":
             raise ValueError("omit container with flare: {} (automatic source build), or set builder: flare")
-        if recipe.builder == "flare" and recipe.builder_config:
+        if recipe.builder == "flare" and set(recipe.builder_config or {}) - {"rebuild"}:
             raise ValueError("use flare.build instead of builder_config")
         if recipe.command:
             raise ValueError("flare uses structured serving options; command templates are not supported")
@@ -276,8 +276,8 @@ class FlareRuntime(RuntimePlugin):
         if published and filename != "model.safetensors":
             raise ValueError("published cores use package_filename: model.safetensors")
         relative = PurePosixPath(filename)
-        if relative.is_absolute() or ".." in relative.parts or relative.suffix != ".safetensors":
-            raise ValueError("package_filename must be a relative .safetensors filename inside model")
+        if relative.is_absolute() or ".." in relative.parts or filename in {".", ".."} or relative.suffix not in {"", ".safetensors"}:
+            raise ValueError("package_filename must be a relative .safetensors or extensionless packed-core filename inside model")
         # Avoid a host-model-path remap that would invalidate this package's companions.
         path_override = getattr(recipe.cluster_config, "resolved_model_path", None)
         if path_override and path_override != directory:
@@ -383,6 +383,11 @@ class FlareRuntime(RuntimePlugin):
     def prepare(self, recipe, hosts, config=None, dry_run=False, transfer_mode="auto", overrides=None):
         self._validated_config(recipe, overrides)
         self._validate_topology(recipe, overrides, len(hosts))
+
+    def prepare_build(self, recipe, hosts, config=None, dry_run=False, transfer_mode="auto", overrides=None):
+        # Image preparation can target one busy host of a multi-host recipe.
+        # Capture/run still validate placement and full TP topology elsewhere.
+        self._validated_config(recipe, overrides)
 
     def _validate_topology(self, recipe, overrides, num_nodes, placement=None):
         config = recipe.build_config_chain(overrides)

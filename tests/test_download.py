@@ -104,7 +104,6 @@ def test_published_recipe_keeps_hf_identity_and_generates_rank_local_commands(se
     [
         {"model_revision": "gb10"},
         {"model": "/local/core"},
-        {"flare": {"download": DOWNLOAD, "prepare": {}}},
         {"flare": {"download": {**DOWNLOAD, "publisher_fingerprint": "bad"}}},
         {"flare": {"download": {**DOWNLOAD, "unknown": 1}}},
     ],
@@ -278,7 +277,9 @@ def test_metadata_does_not_fall_back_on_non_404_errors(tmp_path, hf_server, monk
 
     monkeypatch.setattr(host, "build_opener", lambda *args: Opener())
     monkeypatch.setattr(host, "native", lambda *args: pytest.fail("failed acquisition cannot reach native planning"))
-    with pytest.raises(host.NetworkFailure, match=f"HF HTTP {code}"):
+    error_type = RuntimeError if code in (401, 403) else host.NetworkFailure
+    message = f"authorization denied: HTTP {code}" if code in (401, 403) else f"HF HTTP {code}"
+    with pytest.raises(error_type, match=message):
         host.metadata(item)
     assert len(requests) == 1 and "/resolve/" + item["revision"] + "/publisher.json" in requests[0]
 

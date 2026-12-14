@@ -28,8 +28,11 @@ fn plan(primary: &Path, profiles: &[Publisher], tp: u32, rank: u32) -> Result<Va
         }
     }
     if matches.len() != 1 {
-        return Err("core must have exactly one deployment with the requested TP size".into());
+        return Err("SPARKRUN_FLARE_UNAVAILABLE core must have exactly one deployment with the requested TP size".into());
     }
+    let deployment = catalog.deployment_body(matches[0])?;
+    let architecture = deployment.architecture;
+    let contract = deployment.contract;
     let verified = catalog.into_deployment(matches[0], Some(rank))?;
     let required = reader::required_payloads(&verified)?;
     let mut files = BTreeSet::new();
@@ -44,7 +47,10 @@ fn plan(primary: &Path, profiles: &[Publisher], tp: u32, rank: u32) -> Result<Va
             files.insert(location.file.clone());
         }
     }
-    Ok(json!({"rank": rank, "tensor_parallel": tp, "files": files,
+    Ok(json!({"rank": rank, "tensor_parallel": tp, "files": files, "architecture": architecture,
+        "contract": contract.map(|value| json!({"max_sequence_tokens": value.max_sequence_tokens,
+            "prefill_chunk_size": value.prefill_chunk_size, "max_active": value.max_active,
+            "pages": value.pages, "page_tokens": value.page_tokens})),
         "core_id": verified.core_id().iter().map(|b| format!("{b:02x}")).collect::<String>(),
         "envelope_sha256": verified.envelope_digest().iter().map(|b| format!("{b:02x}")).collect::<String>(),
         "publisher": verified.publisher(), "hardware": verified.core().hardware_identity,

@@ -27,7 +27,7 @@ flare = "sparkrun_flare"
 where = ["src"]
 
 [tool.setuptools.package-data]
-sparkrun_flare = ["*.Dockerfile", "*.rs"]
+sparkrun_flare = ["*.Dockerfile", "*.rs", "container/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
