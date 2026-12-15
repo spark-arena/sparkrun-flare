@@ -134,9 +134,9 @@ def test_plan_is_structured_and_does_not_approve_publishers(prepare_recipe):
     assert plan.settings["stage"] == "/packages/.new.sparkrun-test"
 
 
-@pytest.mark.parametrize("world", [1, 2])
+@pytest.mark.parametrize("world", [1, 2, 4])
 def test_full_roundtrip_publishes_identical_complete_packages(tmp_path, prepare_recipe, fake_tools, world):
-    hosts = ["head", "peer"][:world]
+    hosts = ["head", "peer", "p2", "p3"][:world]
     plan = plan_preparation(prepare_recipe(world, **fake_tools), hosts, rendezvous="10.0.0.1:29630" if world > 1 else None)
     session = LocalHosts(tmp_path)
     execute_preparation(plan, session, report=lambda _: None)
@@ -339,3 +339,34 @@ def test_invalid_tuning_effort_rejected(prepare_recipe):
 
     with pytest.raises(RecipeError, match="autotune_effort"):
         prepare_recipe(autotune_effort="fast")
+
+
+def test_deepseek_capture_options_reach_export_and_not_join(prepare_recipe):
+    options = {
+        "max_concurrency": 32, "prefill_chunk_size": 8192, "image_concurrency": 4,
+        "mtp_draft_tokens": 7, "speculative_token_capacity": 256, "speculative_graph_budget": 80,
+        "row_shard_prefill": True, "row_shard_attention": True, "packed_prefill": True,
+        "vocabulary_parallel_sampling": True, "draft_head_quantization": "nvfp4",
+        "markov_head_quantization": "fp8", "mla_compute_mode": "bf16", "expert_scale_compression": "csf",
+        "speculative_method": "dspark",
+    }
+    plan = plan_preparation(prepare_recipe(4, **options), ["head", "p1", "p2", "p3"], rendezvous="10.0.0.1:29630")
+    head, *peers = plan.commands
+    for key, value in options.items():
+        flag = "--" + key.replace("_", "-")
+        assert flag in head
+        if type(value) is not bool:
+            assert head[head.index(flag) + 1] == str(value)
+        assert all(flag not in peer for peer in peers)
+    assert head[-2:] == ("--", "qwen3.8-27b")
+
+
+@pytest.mark.parametrize("options", [
+    {"row_shard_prefill": "yes"}, {"speculative_token_capacity": 0},
+    {"draft_head_quantization": "not-a-format"}, {"mla_compute_mode": "fp32"},
+])
+def test_invalid_deepseek_capture_settings_fail_before_execution(prepare_recipe, options):
+    from sparkrun.core.recipe import RecipeError
+
+    with pytest.raises(RecipeError):
+        prepare_recipe(**options)

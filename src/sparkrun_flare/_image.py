@@ -19,6 +19,14 @@ def container_assets(directory=None, *, kind="serve"):
         **(
             {
                 "prepare-project.py": (root / "_prepare_project.py").read_text(),
+                **{
+                    name: (root / "container" / name).read_text()
+                    for name in (
+                        "python-license-supplements.json",
+                        "nvidia-ml-py-13.620.70-LICENSE",
+                        "tokenizers-0.23.2-LICENSE",
+                    )
+                },
                 "PrepareOverlay.Dockerfile": (root / "PrepareOverlay.Dockerfile").read_text(),
             }
             if kind == "prepare"

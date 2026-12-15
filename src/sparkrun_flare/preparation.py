@@ -16,9 +16,22 @@ import uuid
 from sparkrun.plugins import FunctionalRecipeItemHandler
 from .runtime import FlareRuntime, _integer, _text
 
-_INTS = {"max_concurrency", "compile_workers", "prefill_chunk_size", "image_concurrency"}
-_BOOLS = {"no_compile", "no_mtp", "language_model_only", "lock_gpu_clocks", "reuse_weights"}
-_CHOICES = {"autotune_effort": {"off", "default", "audit"}}
+_INTS = {
+    "max_concurrency", "compile_workers", "prefill_chunk_size", "image_concurrency",
+    "mtp_draft_tokens", "speculative_token_capacity", "speculative_graph_budget",
+}
+_BOOLS = {
+    "no_compile", "no_mtp", "language_model_only", "lock_gpu_clocks", "reuse_weights",
+    "row_shard_prefill", "row_shard_attention", "packed_prefill", "vocabulary_parallel_sampling",
+}
+_CHOICES = {
+    "autotune_effort": {"off", "default", "audit"},
+    "draft_head_quantization": {"nvfp4", "mxfp8"},
+    "markov_head_quantization": {"nvfp4", "fp8"},
+    "mla_compute_mode": {"auto", "bf16"},
+    "speculative_method": {"dspark", "dfly2", "dflash2"},
+    "expert_scale_compression": {"native", "csf"},
+}
 _STRINGS = {"model", "executable", "flare_executable", "config"}
 
 
@@ -220,6 +233,9 @@ def _capture(session, host, argv, timeout):
 
 
 def _copy(session, source, destination, directory, timeout):
+    transfer = getattr(session, "copy_prepared_package", None)
+    if callable(transfer) and transfer(source, destination, directory, timeout=timeout):
+        return
     # Relay a complete package through the controller with bounded memory. No
     # node-to-node SSH credentials, shell interpolation, or archive buffering.
     producer = session.open_process(source, ["tar", "-C", directory, "-cf", "-", "."])
@@ -330,9 +346,10 @@ def execute_preparation(plan, session, *, timeout=7200, reuse=False, offline=Fal
         for rank, inspector in enumerate(plan.inspectors):
             identities.append(_validate_inspection(json.loads(_checked(session, head, inspector, timeout=timeout)), len(plan.hosts), rank))
         report("Distributing and verifying the complete prepared package")
-        for peer in plan.hosts[1:]:
-            _copy(session, head, peer, settings["stage"] + "/package", timeout)
-        for rank, host in enumerate(plan.hosts):
+        if len(plan.hosts) > 1:
+            _parallel(session, plan.hosts[1:], lambda peer, rank: _copy(session, head, peer, settings["stage"] + "/package", timeout))
+
+        def verify_host(host, rank):
             if host != head:
                 received = json.loads(_checked(session, host, _helper("manifest", settings), timeout=timeout))
                 if received != expected:
@@ -342,6 +359,8 @@ def execute_preparation(plan, session, *, timeout=7200, reuse=False, offline=Fal
             )
             if identity != identities[rank]:
                 raise RuntimeError(f"{host}: package cluster identity changed")
+
+        _parallel(session, plan.hosts, verify_host)
         # Validate every host before exposing any final output. A publication
         # failure can leave completed outputs on earlier hosts, reported below.
         for host in plan.hosts:

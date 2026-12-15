@@ -5,6 +5,7 @@ Copyright 2026 Spark Arena contributors
 """
 
 import argparse
+import hashlib
 import importlib.util
 import importlib.metadata
 import json
@@ -63,9 +64,52 @@ def public_url(url):
     return urlunsplit((value.scheme, value.netloc.rsplit("@", 1)[-1], value.path, "", ""))
 
 
-def python_packages(output, *, distributions=None):
+
+def reviewed_python_notice(distribution, target, output, supplements, review):
+    """Use only reviewed release metadata; unknown packages remain fail-closed."""
+    metadata = distribution.read_text("METADATA") or ""
+    if hashlib.sha256(metadata.encode()).hexdigest() != review["metadata_sha256"]:
+        raise ValueError("reviewed Python notice does not match installed metadata")
+    if review["kind"] == "metadata-only":
+        allowed = {"METADATA", "WHEEL", "RECORD", "INSTALLER", "REQUESTED", "direct_url.json"}
+        files = distribution.files
+        if not files or any(
+            len(PurePosixPath(str(path)).parts) != 2
+            or not PurePosixPath(str(path)).parent.name.endswith(".dist-info")
+            or PurePosixPath(str(path)).name not in allowed
+            for path in files
+        ):
+            raise ValueError("reviewed metadata-only package contains an unexpected payload")
+        (target / "REVIEWED-NOTICE.json").write_text(json.dumps(review, indent=2, sort_keys=True) + "\n")
+        return []
+    if review["kind"] != "license-file":
+        raise ValueError("unknown reviewed Python notice kind")
+    if embedded := review.get("embedded_source"):
+        path = Path(distribution.locate_file(embedded["path"]))
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != embedded["sha256"]:
+            raise ValueError("reviewed embedded Python license source does not match")
+    filename = review["file"]
+    if PurePosixPath(filename).name != filename:
+        raise ValueError("invalid reviewed Python license filename")
+    source = supplements / filename
+    if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != review["sha256"]:
+        raise ValueError("reviewed Python license text is missing or changed")
+    destination = target / filename
+    copy_file(source, destination)
+    return [str(destination.relative_to(output))]
+
+
+def python_packages(output, *, distributions=None, supplements=None):
     """Copy license files shipped by every installed distribution, not a static list."""
     rows, missing = [], []
+    supplements = Path(supplements) if supplements is not None else Path(__file__).parent / "container"
+    manifest = supplements / "python-license-supplements.json"
+    reviews = {}
+    if manifest.is_file():
+        document = json.loads(manifest.read_text())
+        if document.get("format") != 1:
+            raise ValueError("unsupported Python license supplement format")
+        reviews = document["packages"]
     distributions = importlib.metadata.distributions() if distributions is None else distributions
     for distribution in sorted(distributions, key=lambda dist: dist.metadata["Name"].lower()):
         name, version = distribution.metadata["Name"], distribution.version
@@ -88,6 +132,10 @@ def python_packages(output, *, distributions=None):
                 destination = target / path
                 copy_file(original, destination)
                 copied.append(str(destination.relative_to(output)))
+        canonical = re.sub(r"[-_.]+", "-", name).lower()
+        review = reviews.get(canonical + "==" + version) if not copied else None
+        if review is not None:
+            copied = reviewed_python_notice(distribution, target, output, supplements, review)
         row = {
             "name": name,
             "version": version,
@@ -95,11 +143,15 @@ def python_packages(output, *, distributions=None):
             "license_declaration": distribution.metadata.get("License"),
             "license_files": sorted(copied),
         }
+        if review is not None:
+            row["license_review"] = review
+            if review.get("license_expression"):
+                row["license_expression"] = review["license_expression"]
         if direct := distribution.read_text("direct_url.json"):
             direct = json.loads(direct)
             row["source"] = {"url": public_url(direct["url"]), **({"vcs_info": direct["vcs_info"]} if "vcs_info" in direct else {})}
         rows.append(row)
-        if not copied:
+        if not copied and not (review is not None and review["kind"] == "metadata-only"):
             missing.append(name + "==" + version)
     (output / "python-packages.json").write_text(json.dumps(rows, indent=2, sort_keys=True) + "\n")
     if missing:
@@ -138,26 +190,38 @@ def preparation(source, output, *, reuse_toolchain=False):
         ("engine-pyproject.toml", source / "pyproject.toml"),
     ):
         copy_file(origin, target / "preparation" / name)
-    python_packages(target)
-    cuda = sorted(
-        {
-            path.resolve()
-            for root in Path("/usr/local").glob("cuda*")
-            if root.is_dir()
-            for path in root.rglob("*")
-            if path.is_file() and path.name.upper().startswith("EULA")
-        }
-    )
-    if not cuda:
-        raise ValueError("CUDA toolkit EULA was not found in the preparation image")
-    for index, path in enumerate(cuda):
-        copy_file(path, target / "cuda" / str(index) / path.name)
-    (target / "cuda/sources.json").write_text(json.dumps([str(path) for path in cuda], indent=2) + "\n")
-    if Path("/NGC-DL-CONTAINER-LICENSE").is_file():
-        copy_file(Path("/NGC-DL-CONTAINER-LICENSE"), target / "cuda/NGC-DL-CONTAINER-LICENSE")
+    python_packages(target, supplements=source / "sparkrun-container")
+    cuda_notices(target)
     (target / "system-packages.tsv").write_text(
         subprocess.check_output(["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\n"], text=True)
     )
+
+
+
+def cuda_notices(target, *, local=Path("/usr/local"), documentation=Path("/usr/share/doc"),
+                 container_license=Path("/NGC-DL-CONTAINER-LICENSE")):
+    """Keep actual toolkit terms from either toolkit or distro package locations."""
+    paths = {
+        path.resolve()
+        for root in local.glob("cuda*")
+        if root.is_dir()
+        for path in root.rglob("*")
+        if path.is_file() and path.name.upper().startswith("EULA")
+    }
+    # CUDA debs ship their complete SDK EULA as copyright, rather than EULA.txt.
+    for path in documentation.glob("cuda-*/copyright"):
+        if path.is_file():
+            with path.open("rb") as stream:
+                header = stream.read(4096)
+            if b"End User License Agreement" in header and b"CUDA Supplement" in header:
+                paths.add(path.resolve())
+    if not paths:
+        raise ValueError("CUDA toolkit EULA was not found in the preparation image")
+    for index, path in enumerate(sorted(paths)):
+        copy_file(path, target / "cuda" / str(index) / path.name)
+    (target / "cuda/sources.json").write_text(json.dumps([str(path) for path in sorted(paths)], indent=2) + "\n")
+    if container_license.is_file():
+        copy_file(container_license, target / "cuda/NGC-DL-CONTAINER-LICENSE")
 
 
 def main():

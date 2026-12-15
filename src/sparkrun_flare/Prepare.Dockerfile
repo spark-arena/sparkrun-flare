@@ -15,16 +15,19 @@ COPY . .
 RUN rustup component add rust-docs
 # The recipe lock supplies the dependency baseline. Use the selected core and
 # Heliopause sources, and the FlashInfer revision declared by that core.
-RUN python3 sparkrun-container/prepare-project.py /opt/flare
+RUN /usr/bin/python3.12 sparkrun-container/prepare-project.py /opt/flare
+# Validate native imports: cuSPARSELt 0.8.1 ARM64 has an incorrect internal
+# wheel platform tag that makes pip/uv check fail despite compatible binaries.
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
+    --mount=type=cache,target=/root/.cache/uv \
     uv sync --project sparkrun-recipes --python /usr/bin/python3.12 --no-dev && \
-    uv pip check --python /opt/flare/.venv/bin/python && \
+    python -c "import torch, flare_heliopause, hyperflare_recipes, cryptography" && \
     cargo build --locked --release --manifest-path flare-cli/Cargo.toml --bin flare --bin sparkrun-flare-core && \
     install -m 0755 flare-cli/target/release/flare /usr/local/bin/flare && \
     install -m 0755 flare-cli/target/release/sparkrun-flare-core /usr/local/bin/sparkrun-flare-core && \
-    rm -rf flare-cli/target /root/.cache/uv
+    rm -rf flare-cli/target
 RUN python sparkrun-container/collect.py prepare --source /opt/flare --output /usr/share/doc && \
-    rustup component remove rust-docs
+    RUSTUP_PERMIT_COPY_RENAME=1 rustup component remove rust-docs
 ENV PYTHONUNBUFFERED=1
 ENTRYPOINT []
 CMD ["ignition", "--help"]

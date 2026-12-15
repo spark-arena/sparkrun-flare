@@ -602,3 +602,17 @@ def test_successful_digest_pull_is_retained_when_docker_omits_repo_digests(build
     row["RepoDigests"] = []
     path.write_text(json.dumps({"images": {}, "builds": [], "registry": {settings["prebuilt_image"]: row}}))
     assert _build_host.build(settings)["image"] == settings["prebuilt_image"]
+
+
+@pytest.mark.parametrize("prefix", ["", "library/", "docker.io/library/", "index.docker.io/library/"])
+def test_containerd_local_build_digest_is_not_reported_as_a_registry_publication(build_fixture, prefix):
+    settings, path, _ = build_fixture
+    settings["prebuilt_image"] = "ghcr.io/spark-arena/sparkrun-flare:git-unpublished"
+    row = registry_image(settings)
+    repository = settings["image"].rsplit(":", 1)[0]
+    row["RepoDigests"] = [prefix + repository + "@sha256:" + "d" * 64]
+    path.write_text(json.dumps({"images": {settings["image"]: row}, "builds": []}))
+    result = _build_host.build(settings)
+    assert result["image"] == settings["image"]
+    assert "pulls" not in json.loads(path.read_text())
+    assert _build_host.reused_serving_engine(settings, row)["image"] == row["Id"]

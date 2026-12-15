@@ -5,13 +5,17 @@ import hashlib
 from importlib.resources import files
 import json
 import logging
+import re
+import shlex
+import subprocess
 import secrets
 import threading
 import uuid
 
-from sparkrun.plugins import open_cluster_host_session
+from sparkrun.plugins import get_feedback, open_cluster_host_session
 from .preparation import _parallel, execute_preparation, plan_preparation
 from .builder import build_settings
+from .feedback import host_command
 
 logger = logging.getLogger(__name__)
 ROOT = "/sparkrun-flare"
@@ -183,6 +187,42 @@ class ManagedSession:
                     f"{host}: another managed preparation is active or its cache is unavailable: "
                     + process.stderr.read().decode(errors="replace")
                 )
+
+    def copy_prepared_package(self, source, destination, directory, *, timeout):
+        """Prefer existing peer SSH access, with all processes owned by this session."""
+        # Custom controller credentials may not be usable from the head. Retain
+        # the transport-neutral relay when the connection or paths differ.
+        if self.ssh.get("ssh_key") or self.ssh.get("ssh_options"):
+            return False
+        if self.mapped(source, directory) != self.mapped(destination, directory):
+            return False
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", destination):
+            return False
+        user = self.ssh.get("ssh_user")
+        if user and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", user):
+            return False
+        target = (user + "@" if user else "") + destination
+        ssh = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+               "-o", "ForwardAgent=no", "-o", "ConnectTimeout=10"]
+        try:
+            if self.session.execute(source, ["rsync", "--version"], timeout=15).returncode:
+                return False
+            if self.session.execute(source, [*ssh, target, "command -v rsync"], timeout=15).returncode:
+                return False
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            return False
+        path = self.mapped(source, directory).rstrip("/") + "/"
+        arguments = ["rsync", "--archive", "--no-owner", "--no-group", "--partial", "--protect-args",
+                     "--timeout=600", "--rsh", shlex.join(ssh), "--", path, target + ":" + path]
+        result = host_command(
+            self.session, source, arguments,
+            feedback=get_feedback("flare", logger=logger),
+            label=f"Prepared package: {source} → {destination} over existing peer SSH", timeout=timeout,
+        )
+        if result.returncode:
+            raise RuntimeError(f"{source} → {destination}: prepared package transfer failed: "
+                               + result.stderr.decode(errors="replace")[-8192:])
+        return True
 
     def command(self, host, argv):
         if argv[:2] == ["python3", "-c"] and len(argv) == 5:

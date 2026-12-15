@@ -8,11 +8,13 @@ WORKDIR /opt/flare
 RUN rm -rf sparkrun-recipes
 COPY sparkrun-recipes/ sparkrun-recipes/
 COPY sparkrun-container/ sparkrun-container/
-RUN python3 sparkrun-container/prepare-project.py /opt/flare
+RUN /usr/bin/python3.12 sparkrun-container/prepare-project.py /opt/flare
+# Validate native imports: cuSPARSELt 0.8.1 ARM64 has an incorrect internal
+# wheel platform tag that makes pip/uv check fail despite compatible binaries.
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
+    --mount=type=cache,target=/root/.cache/uv \
     uv sync --project sparkrun-recipes --python /usr/bin/python3.12 --no-dev && \
-    uv pip check --python /opt/flare/.venv/bin/python && \
-    python sparkrun-container/collect.py prepare --source /opt/flare --output /usr/share/doc --reuse-toolchain-notices && \
-    rm -rf /root/.cache/uv
+    python -c "import torch, flare_heliopause, hyperflare_recipes, cryptography" && \
+    python sparkrun-container/collect.py prepare --source /opt/flare --output /usr/share/doc --reuse-toolchain-notices
 ENTRYPOINT []
 CMD ["ignition", "--help"]

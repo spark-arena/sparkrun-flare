@@ -255,3 +255,20 @@ def test_registry_rejects_metadata_with_a_wrong_content_digest(monkeypatch):
     monkeypatch.setattr(registry, "urlopen", lambda *args, **kwargs: BytesIO(b'{"config": {}}'))
     with pytest.raises(ValueError, match="digest mismatch"):
         registry.document("https://ghcr.io/v2/example", digest="sha256:" + "0" * 64)
+
+
+def test_preparation_context_stages_reviewed_python_notices(tmp_path, monkeypatch):
+    def checkout(destination, url, revision):
+        destination.mkdir(parents=True, exist_ok=True)
+        if url.endswith("hyperflare-inference.git"):
+            (destination / "flare-cli/src").mkdir(parents=True)
+            (destination / "flare-cli/Cargo.toml").write_text('[package]\nname = "fixture"\nversion = "0.1.0"\n')
+    monkeypatch.setattr(_build_host, "checkout_source", checkout)
+    plan = ci.plan("a" * 40, "arm64", PREPARE_IMAGE_REPOSITORY, kind="prepare", recipes_git_revision="b" * 40)
+    destination = tmp_path / "context"
+    _build_host.prepare_context(destination, {**plan["settings"], "identity": plan["identity"]})
+    assets = destination / "sparkrun-container"
+    manifest = json.loads((assets / "python-license-supplements.json").read_text())
+    assert set(manifest["packages"]) == {"cuda-toolkit==13.2.2", "nvidia-ml-py==13.620.70", "tokenizers==0.23.2"}
+    assert "Apache License" in (assets / "tokenizers-0.23.2-LICENSE").read_text()
+    assert "NVIDIA Corporation" in (assets / "nvidia-ml-py-13.620.70-LICENSE").read_text()

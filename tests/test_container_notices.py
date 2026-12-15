@@ -2,7 +2,6 @@
 
 import importlib.metadata
 import json
-from pathlib import Path
 
 import pytest
 
@@ -149,8 +148,10 @@ def test_preparation_refreshes_complete_inventories_after_a_recipe_only_update(t
     cuda = tmp_path / "usr-local/cuda-13.2"
     cuda.mkdir(parents=True)
     (cuda / "EULA.txt").write_text("CUDA license from actual base")
-    real_path = Path
-    monkeypatch.setattr(notices, "Path", lambda value: tmp_path / "usr-local" if str(value) == "/usr/local" else real_path(value))
+    collect_cuda = notices.cuda_notices
+    monkeypatch.setattr(notices, "cuda_notices", lambda target: collect_cuda(
+        target, local=tmp_path / "usr-local", documentation=tmp_path / "doc", container_license=tmp_path / "absent"
+    ))
 
     def command(args, **kwargs):
         if args[:2] == ["rustc", "--print"]:
@@ -179,3 +180,95 @@ def test_preparation_refreshes_complete_inventories_after_a_recipe_only_update(t
     assert not stale.exists()
     assert (target / "preparation/uv.lock").read_text() == "updated dependency lock"
     assert (target / "python-packages.json").is_file()
+
+
+def reviewed_notice_fixture(root, dist, *, kind="license-file"):
+    import hashlib
+
+    root.mkdir()
+    text = root / "fixture-LICENSE"
+    text.write_text("Reviewed complete fixture terms\n")
+    review = {
+        "kind": kind,
+        "metadata_sha256": hashlib.sha256(dist.read_text("METADATA").encode()).hexdigest(),
+        "artifact_url": "https://example.org/reviewed-source.tar.gz",
+    }
+    if kind == "license-file":
+        review.update(file=text.name, sha256=hashlib.sha256(text.read_bytes()).hexdigest(), license_expression="MIT")
+    (root / "python-license-supplements.json").write_text(json.dumps({"format": 1, "packages": {"fixture==1.0": review}}))
+    return review
+
+
+def test_reviewed_license_supplement_copies_full_text_and_source_provenance(tmp_path):
+    dist = distribution(tmp_path / "site", license_file=False, vendored=False)
+    supplements = tmp_path / "supplements"
+    review = reviewed_notice_fixture(supplements, dist)
+    output = tmp_path / "output"
+    output.mkdir()
+    (row,) = notices.python_packages(output, distributions=[dist], supplements=supplements)
+    assert row["license_review"] == review
+    assert row["license_files"] == ["python/fixture-1.0/fixture-LICENSE"]
+    assert (output / row["license_files"][0]).read_text() == "Reviewed complete fixture terms\n"
+
+
+@pytest.mark.parametrize("fault", ["license", "metadata", "version"])
+def test_reviewed_licenses_do_not_authorize_changed_artifacts_or_releases(tmp_path, fault):
+    dist = distribution(tmp_path / "site", license_file=False, vendored=False)
+    supplements = tmp_path / "supplements"
+    reviewed_notice_fixture(supplements, dist)
+    if fault == "license":
+        (supplements / "fixture-LICENSE").write_text("changed terms")
+    else:
+        metadata = dist._path / "METADATA"
+        metadata.write_text(metadata.read_text().replace("Version: 1.0", "Version: 2.0") if fault == "version" else metadata.read_text() + "X-Tampered: yes\n")
+    output = tmp_path / "output"
+    output.mkdir()
+    with pytest.raises(ValueError):
+        notices.python_packages(output, distributions=[dist], supplements=supplements)
+
+
+def test_reviewed_metadata_only_package_is_explicit_and_keeps_no_false_license_claim(tmp_path):
+    dist = distribution(tmp_path / "site", license_file=False, vendored=False)
+    supplements = tmp_path / "supplements"
+    reviewed_notice_fixture(supplements, dist, kind="metadata-only")
+    output = tmp_path / "output"
+    output.mkdir()
+    (row,) = notices.python_packages(output, distributions=[dist], supplements=supplements)
+    assert row["license_files"] == []
+    assert row["license_review"]["kind"] == "metadata-only"
+    assert (output / "python/fixture-1.0/REVIEWED-NOTICE.json").is_file()
+
+
+def test_metadata_only_review_never_accepts_executable_payload(tmp_path):
+    dist = distribution(tmp_path / "site", license_file=False, vendored=False)
+    supplements = tmp_path / "supplements"
+    reviewed_notice_fixture(supplements, dist, kind="metadata-only")
+    (dist._path.parent / "fixture.py").write_text("print('executable payload')\n")
+    with (dist._path / "RECORD").open("a") as stream:
+        stream.write("fixture.py,,\n")
+    output = tmp_path / "output"
+    output.mkdir()
+    with pytest.raises(ValueError, match="unexpected payload"):
+        notices.python_packages(output, distributions=[dist], supplements=supplements)
+
+
+
+def test_cuda_deb_eula_is_collected_from_its_actual_package_location(tmp_path):
+    docs = tmp_path / "usr/share/doc"
+    license_file = docs / "cuda-cudart-dev-13-2/copyright"
+    license_file.parent.mkdir(parents=True)
+    terms = "End User License Agreement\nNVIDIA Software License Agreement and CUDA Supplement\nFull original terms\n"
+    license_file.write_text(terms)
+    output = tmp_path / "output"
+    notices.cuda_notices(output, local=tmp_path / "usr/local", documentation=docs, container_license=tmp_path / "absent")
+    assert (output / "cuda/0/copyright").read_text() == terms
+    assert json.loads((output / "cuda/sources.json").read_text()) == [str(license_file)]
+
+
+def test_cuda_copyright_without_actual_eula_does_not_pass_notice_check(tmp_path):
+    docs = tmp_path / "doc"
+    path = docs / "cuda-example/copyright"
+    path.parent.mkdir(parents=True)
+    path.write_text("Copyright only, no license terms")
+    with pytest.raises(ValueError, match="EULA was not found"):
+        notices.cuda_notices(tmp_path / "output", local=tmp_path / "local", documentation=docs)

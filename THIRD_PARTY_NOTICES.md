@@ -59,7 +59,7 @@ The image is not licensed as a whole under Apache-2.0.
 
 The NVIDIA CUDA toolkit is governed by its SDK EULA and CUDA supplement:
 https://docs.nvidia.com/cuda/eula/index.html. The EULA supplied by the actual
-base image is retained in its original toolkit location and copied under
+base image is retained in its original toolkit/package location and copied under
 `/usr/share/doc/sparkrun-flare/cuda/`; `sources.json` records the original
 paths. Any `/NGC-DL-CONTAINER-LICENSE` is preserved and copied there as well.
 Installed NVIDIA wheels retain their own license/EULA files, collected with
@@ -72,6 +72,16 @@ license-file paths. `python/<name-version>/` contains the distributed METADATA
 and every discovered LICENSE, COPYING, NOTICE and COPYRIGHT file, including
 nested vendored component notices. Publication fails if a distribution supplies
 no license text; add a reviewed supplement instead of silently omitting it.
+Reviewed, release-specific supplements recover the BSD-3-Clause notice embedded
+in `nvidia-ml-py==13.620.70` and the Apache-2.0 license from the published
+`tokenizers==0.23.2` source archive. Their artifact URLs, hashes, and installed
+metadata hashes are recorded in `license_review` entries. `cuda-toolkit==13.2.2`
+is a reviewed metadata-only dependency selector: its wheel has no executable or
+library payload and declares no independent license. Its exact metadata hash and
+metadata-only file list are checked, and a REVIEWED-NOTICE.json is retained;
+the actual CUDA components retain their own licenses and the SDK EULA. Unknown
+releases, altered metadata, changed supplemental texts, or unexpected payloads
+remain errors.
 An inventory or SBOM is not a substitute for the full license texts. Recipe-only
 derived images refresh the resolved lock and Python/Rust inventories after
 syncing the replacement project, and remove stale collected notices for packages

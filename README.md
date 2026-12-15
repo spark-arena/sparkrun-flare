@@ -280,7 +280,10 @@ The plugin performs these steps:
    and join run in temporary GPU containers.
    Ignition publishes an immutable entry in its core cache; the plugin stages
    that exact entry as a standalone directory, verifies it, and copies and
-   atomically publishes the complete package on every host.
+   atomically publishes the complete package on every host. Eligible managed
+   hosts copy packages directly over existing verified peer SSH/rsync connections;
+   other connections retain the controller relay. Copies and per-host integrity
+   verification run concurrently, and every host validates before publication.
 4. Use Sparkrun's runtime launch and shutdown machinery, with automatic host
    networking, multi-host RDMA devices, and read-only package/trust mounts.
 
@@ -293,6 +296,15 @@ Image builds use host networking, including on hosts without a Docker bridge.
 `HF_TOKEN` follows Sparkrun's normal credential resolution; it is sent through
 the host session into a private temporary environment file and removed after
 preparation. It is never put into a recipe, image layer, or serving container.
+
+Capture options belong in `flare.prepare`; serving defaults do not add graphs to
+an already captured core. In addition to concurrency, prefill chunk size, image
+concurrency and compilation settings, preparation supports `mtp_draft_tokens`,
+`speculative_method`, `speculative_token_capacity`, `speculative_graph_budget`, `row_shard_prefill`,
+`row_shard_attention`, `packed_prefill`, `vocabulary_parallel_sampling`,
+`draft_head_quantization`, `markov_head_quantization`, `mla_compute_mode`, and
+`expert_scale_compression`. The selected upstream recipe validates which
+combinations it supports. These settings participate in local capture identity.
 
 ## Core selection and lifecycle commands
 
@@ -475,6 +487,10 @@ explicitly. Dry runs do not contact Git. Offline runs reuse saved resolutions
 under the controller cache's `flare/source-*.json` and
 `flare/recipes-source-*.json` and require the corresponding images to be cached. An online resolution failure does not silently use stale
 source: retry, select offline mode, or supply an explicit commit.
+
+Preparation does not apply compatibility fixes to upstream recipe implementation
+code. Fix source defects upstream, or select a maintained fork with
+`flare.build.recipes_git_url` and `flare.build.recipes_git_revision`.
 
 ### Published serving images
 

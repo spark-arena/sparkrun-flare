@@ -39,9 +39,20 @@ def verify(row, settings, label):
         raise RuntimeError("serving image architecture does not match flare.build.platform")
 
 
+
+def registry_digests(settings, row):
+    # Docker's containerd store also synthesizes RepoDigests for local builds.
+    # Our cache repository is a local retention name, never a publication target.
+    repository = settings["image"].rsplit(":", 1)[0]
+    local_names = {repository, "library/" + repository, "docker.io/library/" + repository, "index.docker.io/library/" + repository}
+    return sorted(
+        ref for ref in row.get("RepoDigests", ())
+        if re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", ref) and ref.split("@", 1)[0] not in local_names
+    )
+
 def image_result(settings, row, message, *, pulled=None):
     """Keep a resident registry digest, never infer one from a build label."""
-    digests = sorted(ref for ref in row.get("RepoDigests", []) if re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", ref))
+    digests = registry_digests(settings, row)
     # A successful pull by digest is also evidence when Docker omits RepoDigests.
     if pulled and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pulled):
         digests = [pulled]
@@ -51,7 +62,7 @@ def image_result(settings, row, message, *, pulled=None):
 
 
 def reused_serving_engine(settings, row):
-    digests = sorted(ref for ref in row.get("RepoDigests", ()) if re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", ref))
+    digests = registry_digests(settings, row)
     reference = settings.get("serving_base_image")
     reference = reference if reference in digests else digests[0] if digests else row["Id"]
     progress("serving_reused", "Reusing the compatible serving image unchanged; no extra capacity metadata is required")
@@ -191,7 +202,10 @@ def prepare_context(checkout, settings):
         expected = settings["identity"]["container_assets"]
         names = {"LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "collect.py"}
         if settings.get("kind") == "prepare":
-            names |= {"PrepareOverlay.Dockerfile", "prepare-project.py"}
+            names |= {
+                "PrepareOverlay.Dockerfile", "prepare-project.py", "python-license-supplements.json",
+                "nvidia-ml-py-13.620.70-LICENSE", "tokenizers-0.23.2-LICENSE",
+            }
         else:
             names |= {"ServeOverlay.Dockerfile", "engine-policy.py"}
         if set(assets) != names or set(assets) != set(expected):

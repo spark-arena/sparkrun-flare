@@ -455,16 +455,23 @@ class FlareRuntime(RuntimePlugin):
         package, values = self._validated_config(recipe, overrides)
         # exec preserves the serving PID tracked by Sparkrun's shared lifecycle.
         from .download import is_published, MOUNT, primary_path
+        from .managed import is_managed
 
         published = is_published(recipe)
+        managed = is_managed(recipe)
         world = _integer(recipe.build_config_chain(overrides).get("tensor_parallel") or 1, "tensor_parallel")
         if published:
             package = primary_path(recipe, rank, world)
         argv = ["exec", "flare", "run", str(package), "--gpus", "0"]
         if published:
             argv += ["--config", MOUNT + "/flare/config.toml", "--offline", "--tensor-parallel", str(world)]
-            if world > 1:
-                argv.append("--prestaged")
+        elif managed:
+            # Every selected host already has its independently verified core.
+            # Native peer startup still opens a model store; its scratch store
+            # must be writable for the host UID used by the Docker executor.
+            argv += ["--core-cache", "/tmp/sparkrun-flare-cores", "--offline", "--tensor-parallel", str(world)]
+        if (published or managed) and world > 1:
+            argv.append("--prestaged")
         skip = set(skip_keys)
         if peer:
             skip.update(_HEAD_ONLY)

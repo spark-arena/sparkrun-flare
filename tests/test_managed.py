@@ -200,6 +200,26 @@ def test_managed_default_schema_and_serving_command(self_recipe):
     assert "--trust-store /opt/sparkrun-flare/trust/trust.toml" in command
 
 
+@pytest.mark.parametrize("world", [1, 4])
+def test_managed_serving_uses_writable_native_store_and_preplaced_ranks(self_recipe, world):
+    import shlex
+
+    recipe = self_recipe(world, model="org/model", model_revision="b" * 40, flare={})
+    runtime = FlareRuntime()
+    for rank in range(world):
+        command = (
+            runtime.generate_command(recipe, {}, False)
+            if world == 1
+            else runtime.generate_node_command(recipe, {}, "10.0.0.1", world, rank)
+        )
+        argv = shlex.split(command)
+        assert argv[argv.index("--core-cache") + 1] == "/tmp/sparkrun-flare-cores"
+        assert "--offline" in argv
+        assert argv[argv.index("--tensor-parallel") + 1] == str(world)
+        assert ("--prestaged" in argv) is (world > 1)
+        assert argv[argv.index("--publisher-keys") + 1] == "/opt/sparkrun-flare/trust/publisher.json"
+
+
 @pytest.mark.parametrize(
     "prepare",
     [
@@ -392,3 +412,56 @@ def test_preparation_image_change_reexports_with_same_serving_image(managed_fixt
     assert sum("export" in row for row in invocations) == 2
     for state in (first, second):
         assert (Path(facts["head"]["root"]) / "packages" / state["key"] / ".sparkrun-flare.json").is_file()
+
+
+def direct_copy_session(*, ssh=None, different_roots=False):
+    from unittest.mock import Mock
+
+    base = Mock()
+    base.execute.return_value = HostCommandResult('head', 0)
+    facts = {'head': {'root': '/cache/flare'}, 'peer': {'root': '/other/flare' if different_roots else '/cache/flare'}}
+    session = managed.ManagedSession(base, None, ssh or {}, facts, 'prep:test', 'key', 2)
+    return session, base
+
+
+def test_managed_direct_package_copy_uses_owned_session_and_existing_ssh(monkeypatch):
+    from unittest.mock import Mock
+
+    session, base = direct_copy_session()
+    transfer = Mock(return_value=HostCommandResult('head', 0))
+    monkeypatch.setattr(managed, 'host_command', transfer)
+    monkeypatch.setattr(managed, 'get_feedback', lambda *args, **kwargs: object())
+    assert session.copy_prepared_package('head', 'peer', '/sparkrun-flare/stage/package', timeout=60)
+    call = transfer.call_args
+    assert call.args[:2] == (base, 'head')
+    command = call.args[2]
+    assert command[0] == 'rsync' and '--protect-args' in command
+    assert command[-2:] == ['/cache/flare/stage/package/', 'peer:/cache/flare/stage/package/']
+    assert 'StrictHostKeyChecking=yes' in command[command.index('--rsh') + 1]
+    assert 'ForwardAgent=no' in command[command.index('--rsh') + 1]
+    assert call.kwargs['timeout'] == 60
+
+
+@pytest.mark.parametrize('ssh,different_roots', [({'ssh_key': '/controller-only/key'}, False), ({'ssh_options': ['-p', '2222']}, False), ({}, True)])
+def test_managed_direct_transfer_preserves_relay_for_unsupported_connections(ssh, different_roots):
+    session, base = direct_copy_session(ssh=ssh, different_roots=different_roots)
+    assert not session.copy_prepared_package('head', 'peer', '/sparkrun-flare/stage/package', timeout=60)
+    base.execute.assert_not_called()
+
+
+def test_unavailable_peer_ssh_selects_controller_relay():
+    session, base = direct_copy_session()
+    base.execute.side_effect = [HostCommandResult('head', 0), HostCommandResult('head', 255)]
+    assert not session.copy_prepared_package('head', 'peer', '/sparkrun-flare/stage/package', timeout=60)
+
+
+def test_started_direct_transfer_failure_is_not_hidden_by_a_relay_retry(monkeypatch):
+    from unittest.mock import Mock
+    from sparkrun_flare.preparation import _copy
+
+    session, base = direct_copy_session()
+    monkeypatch.setattr(managed, 'host_command', Mock(return_value=HostCommandResult('head', 12, stderr=b'connection lost')))
+    monkeypatch.setattr(managed, 'get_feedback', lambda *args, **kwargs: object())
+    with pytest.raises(RuntimeError, match='connection lost'):
+        _copy(session, 'head', 'peer', '/sparkrun-flare/stage/package', 60)
+    base.open_process.assert_not_called()

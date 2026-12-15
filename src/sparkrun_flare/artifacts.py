@@ -63,6 +63,7 @@ def call(session, host, operation, settings, *, timeout=7200):
 
 def lookup(context, facts, *, verify=False):
     from ._compat import scope_operation
+    from .preparation import _parallel
 
     if (
         context.options.dry_run
@@ -74,10 +75,12 @@ def lookup(context, facts, *, verify=False):
     _, ssh = scope_operation(context.plan.cluster, sctx=context.sctx, prepare=False)
     session = open_cluster_host_session(context.plan.cluster, ssh_kwargs=ssh)
     try:
-        records = [
-            call(session, host, "check" if verify else "read", {"root": facts[host]["root"], "intent": key})
-            for host in context.plan.host_list
-        ]
+        records_by_host = _parallel(
+            session,
+            context.plan.host_list,
+            lambda host, rank: call(session, host, "check" if verify else "read", {"root": facts[host]["root"], "intent": key}),
+        )
+        records = [records_by_host[host] for host in context.plan.host_list]
     finally:
         session.close()
     if not any(records):
@@ -131,8 +134,9 @@ def remember(context, state, source):
 def verify_local(context, state):
     """Verify both the durable file manifest and each rank's native signatures."""
     from ._compat import scope_operation, stage_auxiliary_image
-    from .preparation import _validate_inspection
+    from .preparation import _parallel, _validate_inspection
     from .managed import ROOT
+    from sparkrun.plugins import resolve_distributed_image
 
     verified = lookup(context, state["facts"], verify=True)
     if verified is None:
@@ -141,15 +145,28 @@ def verify_local(context, state):
     _, ssh = scope_operation(context.plan.cluster, sctx=context.sctx, prepare=False)
     session = open_cluster_host_session(context.plan.cluster, ssh_kwargs=ssh)
     try:
-        for rank, host in enumerate(context.plan.host_list):
+        # Resolve in the operation's context before spawning verification threads.
+        # OCI Relay can retain a registry pin by local Docker ID without a RepoDigest.
+        images = {
+            host: resolve_distributed_image(state["image"], host, ssh_kwargs=ssh, session=session)
+            for host in context.plan.host_list
+        }
+
+        def verify_host(host, rank):
             row, key = state["facts"][host], state["key"]
             filename = context.plan.recipe.build_config_chain(context.options.overrides).get("package_filename") or "model.safetensors"
             argv = [
                 "docker",
                 "run",
                 "--rm",
+                "--pull",
+                "never",
                 "--network",
                 "none",
+                "--env",
+                "HOME=/tmp",
+                "--workdir",
+                "/tmp",
                 "--user",
                 f"{row['uid']}:{row['gid']}",
                 "--mount",
@@ -158,9 +175,11 @@ def verify_local(context, state):
                 "type=bind,src=/etc/passwd,dst=/etc/passwd,readonly",
                 "--entrypoint",
                 "flare",
-                state["image"],
+                images[host],
                 "inspect",
                 f"{ROOT}/packages/{key}/{filename}",
+                "--core-cache",
+                "/tmp/sparkrun-flare-inspection",
                 "--json",
                 "--publisher-keys",
                 f"{ROOT}/public/{key}/publisher.json",
@@ -173,6 +192,8 @@ def verify_local(context, state):
             if result.returncode:
                 raise RuntimeError(f"{host}: local core native verification failed: " + result.stderr.decode(errors="replace"))
             _validate_inspection(json.loads(result.stdout), len(context.plan.host_list), rank)
+
+        _parallel(session, context.plan.host_list, verify_host)
     finally:
         session.close()
     return state
