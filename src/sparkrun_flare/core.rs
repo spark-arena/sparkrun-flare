@@ -22,8 +22,11 @@ fn plan(primary: &Path, profiles: &[Publisher], tp: u32, rank: u32) -> Result<Va
     let metadata = Metadata::open(primary)?;
     let catalog = protection::verify_metadata(&metadata, profiles, Selection::Catalog)?;
     let mut matches = Vec::new();
+    let mut tensor_parallel_sizes = BTreeSet::new();
     for index in 0..catalog.core().deployments.len() {
-        if catalog.deployment_body(index)?.tensor_parallel == tp {
+        let size = catalog.deployment_body(index)?.tensor_parallel;
+        tensor_parallel_sizes.insert(size);
+        if size == tp {
             matches.push(index);
         }
     }
@@ -34,6 +37,12 @@ fn plan(primary: &Path, profiles: &[Publisher], tp: u32, rank: u32) -> Result<Va
     let architecture = deployment.architecture;
     let contract = deployment.contract;
     let verified = catalog.into_deployment(matches[0], Some(rank))?;
+    // Match native deployment selection: an omitted/zero shared ceiling is
+    // supplied by the authenticated rank execution, rather than recipe hints.
+    let max_active = contract.as_ref().and_then(|value| value.max_active)
+        .filter(|value| *value > 0)
+        .unwrap_or_else(|| verified.rank(rank).and_then(|body| body.execution.as_ref())
+            .map_or(1, |execution| execution.max_active.max(1)));
     let required = reader::required_payloads(&verified)?;
     let mut files = BTreeSet::new();
     for id in required {
@@ -47,9 +56,9 @@ fn plan(primary: &Path, profiles: &[Publisher], tp: u32, rank: u32) -> Result<Va
             files.insert(location.file.clone());
         }
     }
-    Ok(json!({"rank": rank, "tensor_parallel": tp, "files": files, "architecture": architecture,
+    Ok(json!({"rank": rank, "tensor_parallel": tp, "tensor_parallel_sizes": tensor_parallel_sizes, "files": files, "architecture": architecture,
         "contract": contract.map(|value| json!({"max_sequence_tokens": value.max_sequence_tokens,
-            "prefill_chunk_size": value.prefill_chunk_size, "max_active": value.max_active,
+            "prefill_chunk_size": value.prefill_chunk_size, "max_active": max_active,
             "pages": value.pages, "page_tokens": value.page_tokens})),
         "core_id": verified.core_id().iter().map(|b| format!("{b:02x}")).collect::<String>(),
         "envelope_sha256": verified.envelope_digest().iter().map(|b| format!("{b:02x}")).collect::<String>(),
@@ -127,10 +136,19 @@ mod tests {
     use std::sync::Arc;
 
     fn fixture(parent: &Path) -> (std::path::PathBuf, Publisher) {
-        let directory = parent.join("core");
-        fs::create_dir_all(&directory).unwrap();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
         let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        fixture_with(parent, 2, 1, &key)
+    }
+
+    fn fixture_with(parent: &Path, tp: u32, prefill: u32, key: &Ed25519KeyPair) -> (std::path::PathBuf, Publisher) {
+        fixture_with_capacity(parent, tp, prefill, key, Some(32), None)
+    }
+
+    fn fixture_with_capacity(parent: &Path, tp: u32, prefill: u32, key: &Ed25519KeyPair,
+                             contract_active: Option<u64>, execution_active: Option<u64>) -> (std::path::PathBuf, Publisher) {
+        let directory = parent.join("core");
+        fs::create_dir_all(&directory).unwrap();
         let public_key = key.public_key().as_ref().try_into().unwrap();
         let publisher = Publisher {
             name: "Rank fixture".into(),
@@ -139,7 +157,7 @@ mod tests {
             development: false,
         };
         let mut ranks = Vec::new();
-        for rank in 0..2 {
+        for rank in 0..tp {
             let weights = vec![rank as u8 + 1; 128];
             let id = PayloadId::of(&weights);
             let raw = parent.join(format!("weights-{rank}"));
@@ -149,8 +167,11 @@ mod tests {
             ranks.push(export::PublishRank {
                 body: wire::RankBody {
                     rank,
-                    deployment_id: "gb10-tp2".into(),
+                    deployment_id: format!("gb10-tp{tp}"),
                     context: Some(Default::default()),
+                    execution: execution_active.map(|max_active| flare_helios::runtime_core::wire::Execution {
+                        max_active, ..Default::default()
+                    }),
                     allocations: vec![wire::Allocation {
                         name: "weights".into(),
                         nbytes: 128,
@@ -182,7 +203,7 @@ mod tests {
                     relative: format!("weights/rank-{rank}.safetensors"),
                     tensor: Some(container::COMPANION_TENSOR.into()),
                     source: container::Slice::new(Arc::new(fs::File::open(&raw).unwrap()), 0, 128)
-                        .unwrap(),
+                        .unwrap().into(),
                     id,
                 }],
                 resources: vec![export::PublishResource {
@@ -195,8 +216,9 @@ mod tests {
         let contract = flare_helios::runtime_core::wire::ServingContract {
             model_id: "rank-fixture".into(),
             identity: "rank-fixture-gb10".into(),
-            max_sequence_tokens: 8,
-            prefill_chunk_size: 1,
+            max_sequence_tokens: 1048576,
+            prefill_chunk_size: u64::from(prefill),
+            max_active: contract_active,
             pages: 1,
             state_rows: 1,
             page_tokens: 1,
@@ -228,25 +250,67 @@ mod tests {
             deployments: vec![export::PublishDeployment {
                 payloads: vec![],
                 body: wire::DeploymentBody {
-                    deployment_id: "gb10-tp2".into(),
+                    deployment_id: format!("gb10-tp{tp}"),
                     architecture: vec![12, 1],
-                    tensor_parallel: 2,
+                    tensor_parallel: tp,
                     contract: Some(contract),
                     cluster: Some(flare_helios::runtime_core::wire::Cluster {
-                        world: 2,
+                        world: tp,
                         export_id: "rank-fixture".into(),
                     }),
                     ..Default::default()
                 },
                 ranks,
             }],
-            core_id: [31; 32],
+            core_id: [tp as u8; 32],
             public_key,
             accepted: "example".into(),
             no_weights: false,
         };
-        export::publish(&request, &key, export::Destination::Directory(&directory)).unwrap();
+        export::publish(&request, key, export::Destination::Directory(&directory)).unwrap();
         (directory, publisher)
+    }
+
+    #[test]
+    fn combined_tp3_tp4_preserves_distinct_prefills_and_all_rank_selections() {
+        use flare_helios::core::conversion::{combine, CombineRequest};
+        let temporary = tempfile::tempdir().unwrap();
+        let root = std::env::var("SPARKRUN_FLARE_MULTI_FIXTURE")
+            .map(std::path::PathBuf::from).unwrap_or_else(|_| temporary.path().to_path_buf());
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let (tp3, publisher) = fixture_with(&root.join("tp3"), 3, 6144, &key);
+        let (tp4, _) = fixture_with(&root.join("tp4"), 4, 8192, &key);
+        let output = root.join("combined");
+        combine(&CombineRequest {
+            sources: &[tp3, tp4], output: &output, publishers: std::slice::from_ref(&publisher),
+            accepted: "example", target_accepted: "example", target_publisher: None, key: &key,
+        }).unwrap();
+        fs::write(root.join("publisher.json"), serde_json::to_vec(&vec![publisher.clone()]).unwrap()).unwrap();
+        for (tp, prefill) in [(3, 6144), (4, 8192)] {
+            for rank in 0..tp {
+                let value = plan(&output, std::slice::from_ref(&publisher), tp, rank).unwrap();
+                assert_eq!(value["tensor_parallel_sizes"], json!([3, 4]));
+                assert_eq!(value["contract"]["prefill_chunk_size"], prefill);
+                VerifiedCore::open_tensor_parallel(&output, std::slice::from_ref(&publisher), tp, Some(rank))
+                    .unwrap().verify_stored_data().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn omitted_shared_concurrency_uses_signed_rank_execution() {
+        let temporary = tempfile::tempdir().unwrap();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let (directory, publisher) = fixture_with_capacity(temporary.path(), 2, 1536, &key, None, Some(8));
+        for rank in 0..2 {
+            let value = plan(&directory, std::slice::from_ref(&publisher), 2, rank).unwrap();
+            assert_eq!(value["contract"]["max_active"], 8);
+            assert_eq!(value["contract"]["prefill_chunk_size"], 1536);
+            VerifiedCore::open_tensor_parallel(&directory, std::slice::from_ref(&publisher), 2, Some(rank))
+                .unwrap().verify_stored_data().unwrap();
+        }
     }
 
     #[test]

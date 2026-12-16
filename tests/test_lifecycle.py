@@ -5,6 +5,7 @@ import json
 from unittest.mock import Mock
 
 import pytest
+import yaml
 
 from test_recipe import self_recipe as self_recipe, context
 from test_plugin import cli_env as cli_env, cli, ROOT
@@ -163,6 +164,61 @@ def test_real_lifecycle_cli_dry_runs(cli_env, tmp_path, command):
         assert value["argv"][-1].startswith("nvidia/Qwen3.8-27B-NVFP4@")
     elif command == "prepare":
         assert value["source"] == "local" and value["paths"]
+
+
+@pytest.mark.parametrize(
+    "download, override, expected",
+    [
+        ({**DOWNLOAD, "repository": "production/core", "revision": "main"}, None, "production/core"),
+        ({**DOWNLOAD, "repository": "production/core", "revision": "main"}, "other/core", "other/core"),
+        (None, None, None),
+        (DOWNLOAD, None, None),
+    ],
+)
+def test_publish_cli_destination_defaults_only_to_explicit_recipe_repository(cli_env, tmp_path, download, override, expected):
+    recipe = yaml.safe_load((ROOT / "examples/self-contained.yaml").read_text())
+    if download is not None:
+        recipe["flare"]["download"] = download
+    path = tmp_path / "recipe.yaml"
+    path.write_text(json.dumps(recipe))
+    key = tmp_path / "key.pem"
+    key.write_text("dry-run must not parse this key")
+    key.chmod(0o600)
+    args = [
+        "flare", "publish", str(path), "--hosts", "head.invalid", "--dry-run", "--json",
+        "--signing-key", str(key), "--namespace", "fixture", "--publisher-name", "Fixture",
+    ]
+    if override is not None:
+        args += ["--repo", override]
+    result = cli(cli_env, *args)
+    if expected is None:
+        assert result.returncode != 0
+        assert "flare.download.repository" in result.stdout + result.stderr
+        assert "explicit --repo destination" in result.stdout + result.stderr
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert json.loads(result.stdout)["repository"] == expected
+
+
+def test_publish_cli_uses_recipe_and_local_signing_defaults_without_reading_key(cli_env, tmp_path):
+    from pathlib import Path
+
+    config = Path(cli_env["SPARKRUN_CONFIG_DIR"]) / "flare/signing.json"
+    config.parent.mkdir()
+    config.write_text(json.dumps({"version": 1, "publishers": {"fixture": {"name": "Fixture Publisher", "signing_key": "missing.pem"}}}))
+    config.chmod(0o600)
+    recipe = yaml.safe_load((ROOT / "examples/self-contained.yaml").read_text())
+    recipe["flare"]["download"] = {**DOWNLOAD, "repository": "fixture/core", "revision": "main"}
+    path = tmp_path / "recipe.yaml"
+    path.write_text(json.dumps(recipe))
+    result = cli(cli_env, "flare", "publish", str(path), "--hosts", "head.invalid", "--dry-run", "--json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    value = json.loads(result.stdout)
+    assert value["repository"] == "fixture/core"
+    assert value["publisher"] == {
+        "namespace": "fixture", "name": "Fixture Publisher", "signing_key": str(config.parent / "missing.pem"),
+    }
+    assert not (config.parent / "missing.pem").exists()
 
 
 def test_private_signing_file_rejects_public_mode_and_symlink(tmp_path):

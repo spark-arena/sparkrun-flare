@@ -27,23 +27,90 @@ def private_file(filename):
         return stream.read(16385)
 
 
-def publish(options, *, repo, artifact, namespace, name, secret, create_repo, sctx):
+def signing_path(sctx):
+    from sparkrun.core.config import get_config_root
+
+    return get_config_root(getattr(sctx, "variables", None)) / "flare" / "signing.json"
+
+
+def publisher_identity(recipe, *, namespace, name, signing_key, sctx, require_key=True):
+    download = (recipe.plugin_item("flare") or {}).get("download", {})
+    namespace = namespace if namespace is not None else download.get("publisher_namespace")
+    if not namespace or namespace == "local-development" or any(c in namespace for c in "\n\r\x00"):
+        raise ValueError("publishing requires flare.download.publisher_namespace or an explicit production --namespace")
+    path = signing_path(sctx)
+    row = {}
+    if name is None or (require_key and signing_key is None):
+        if path.exists():
+            store = json.loads(private_file(path))
+            if not isinstance(store, dict) or store.get("version") != 1 or not isinstance(store.get("publishers"), dict):
+                raise ValueError("invalid Flare signing identity configuration: " + str(path))
+            row = store["publishers"].get(namespace, {})
+            if not isinstance(row, dict) or set(row) - {"name", "signing_key"}:
+                raise ValueError("invalid Flare signing identity for namespace " + namespace)
+    name = name if name is not None else row.get("name")
+    signing_key = signing_key if signing_key is not None else row.get("signing_key")
+    if not isinstance(name, str) or not name.strip() or any(c in name for c in "\n\r\x00"):
+        raise ValueError("configure the publisher name in " + str(path) + " or supply --publisher-name")
+    if require_key and (not isinstance(signing_key, (str, Path)) or not str(signing_key)):
+        raise ValueError("configure the publisher signing_key in " + str(path) + " or supply --signing-key")
+    if signing_key is not None:
+        signing_key = Path(signing_key).expanduser()
+        if not signing_key.is_absolute():
+            signing_key = path.parent / signing_key
+        signing_key = str(signing_key)
+    return {"namespace": namespace, "name": name, "signing_key": signing_key}
+
+
+def signing_secret(filename, passphrase_file=None):
+    key = private_file(filename)
+    password = None
+    if key.startswith(b"-----BEGIN ENCRYPTED PRIVATE KEY-----"):
+        if passphrase_file:
+            password = private_file(passphrase_file).rstrip(b"\r\n")
+        else:
+            import click
+
+            password = click.prompt("Signing-key passphrase", hide_input=True).encode()
+    return {"key": key, "password": password}
+
+
+def publish(options, *, repo=None, artifact=None, namespace=None, name=None, secret=None, create_repo=False, sctx,
+            signing_key=None, passphrase_file=None):
+    operation = operations.context(options, sctx=sctx)
+    if repo is None:
+        repo = (operation.plan.recipe.plugin_item("flare") or {}).get("download", {}).get("repository")
+        if repo is None:
+            raise ValueError("publishing requires flare.download.repository in the recipe or an explicit --repo destination")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", repo):
         raise ValueError("publish --repo must be ORG/NAME")
-    if not namespace or namespace == "local-development" or not name or any(c in namespace + name for c in "\n\r\x00"):
-        raise ValueError("publish requires a production namespace and publisher name")
-    operation = operations.context(options, sctx=sctx)
+    identity = publisher_identity(
+        operation.plan.recipe, namespace=namespace, name=name, signing_key=signing_key,
+        sctx=operation.sctx, require_key=secret is None,
+    )
+    namespace, name, signing_key = identity["namespace"], identity["name"], identity["signing_key"]
+    download = (operation.plan.recipe.plugin_item("flare") or {}).get("download", {})
+    if repo == download.get("repository") and namespace != download.get("publisher_namespace"):
+        raise ValueError("publication namespace differs from the recipe's destination publisher")
+    expected_fingerprint = download.get("publisher_fingerprint") if namespace == download.get("publisher_namespace") else None
     host = operation.plan.host_list[0]
     if options.dry_run:
         return {
             "host": host,
             "repository": repo,
+            "publisher": identity,
             "artifact": artifact or "existing local artifact record",
             "action": "verify, sign, upload complete publication; no capture",
         }
     if operation.plan.offline and operation.plan.offline.offline:
         raise ValueError("publishing requires online HF access; omit --offline")
-    require_preparation_trust(artifacts.capture_context(operation))
+    from ._image import DEFAULT_GIT_URL, DEFAULT_RECIPES_GIT_URL
+
+    build = build_settings(operation.plan.recipe)
+    standard_sources = build["git_url"] == DEFAULT_GIT_URL and build["recipes_git_url"] == DEFAULT_RECIPES_GIT_URL
+    require_preparation_trust(operation if standard_sources else artifacts.capture_context(operation))
+    if secret is None:
+        secret = signing_secret(signing_key, passphrase_file)
     facts = inventory(operation)
     state = artifacts.lookup(operation, facts)
     if artifact is None:
@@ -80,7 +147,9 @@ def publish(options, *, repo, artifact, namespace, name, secret, create_repo, sc
         "repo": repo,
         "namespace": namespace,
         "name": name,
-        "world": len(operation.plan.host_list),
+        "expected_fingerprint": expected_fingerprint,
+        "world": (state.get("artifact", {}).get("combined", {}).get("tensor_parallel_sizes") if profile else None)
+        or len(operation.plan.host_list),
         "create_repo": create_repo,
         "hf_token": resolve_hf_token(),
         "key": base64.b64encode(secret["key"]).decode(),
@@ -127,7 +196,7 @@ def publish(options, *, repo, artifact, namespace, name, secret, create_repo, sc
         if result.returncode:
             raise RuntimeError(result.stderr.decode(errors="replace")[-8192:])
         value = json.loads(result.stdout)
-        value["path"] = root + "/publications/" + Path(value["path"]).name
+        value["path"] = artifact if value["path"] == "/source" else root + "/publications/" + Path(value["path"]).name
         return {"host": host, **value}
     finally:
         session.close()

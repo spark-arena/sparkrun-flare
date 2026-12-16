@@ -46,6 +46,8 @@ def intent(context, facts):
             for key in ("tensor_parallel", "package_filename", "roce_ring", "roce_chain")
         },
     }
+    if layout := (context.options.strategy_options or {}).get("flare_capture_layout"):
+        identity["capture_layout"] = layout
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:32]
 
 
@@ -75,12 +77,13 @@ def lookup(context, facts, *, verify=False):
     _, ssh = scope_operation(context.plan.cluster, sctx=context.sctx, prepare=False)
     session = open_cluster_host_session(context.plan.cluster, ssh_kwargs=ssh)
     try:
+        record_hosts = context.plan.host_list[:1] if (context.options.strategy_options or {}).get("flare_capture_layout") else context.plan.host_list
         records_by_host = _parallel(
             session,
-            context.plan.host_list,
+            record_hosts,
             lambda host, rank: call(session, host, "check" if verify else "read", {"root": facts[host]["root"], "intent": key}),
         )
-        records = [records_by_host[host] for host in context.plan.host_list]
+        records = [records_by_host[host] for host in record_hosts]
     finally:
         session.close()
     if not any(records):
@@ -120,11 +123,17 @@ def remember(context, state, source):
         "world": len(context.plan.host_list),
         "prepare": context.plan.recipe.plugin_item("flare")["prepare"],
     }
+    if layout := (context.options.strategy_options or {}).get("flare_capture_layout"):
+        record["capture_layout"] = layout
+        record["head_only"] = True
+    if state.get("combined"):
+        record["combined"] = state["combined"]
     _, ssh = scope_operation(context.plan.cluster, sctx=context.sctx, prepare=False)
     session = open_cluster_host_session(context.plan.cluster, ssh_kwargs=ssh)
     try:
         record["preparation_source"] = call(session, context.plan.host_list[0], "image", {"image": state["preparation_image"]})
-        for host in context.plan.host_list:
+        record_hosts = context.plan.host_list[:1] if record.get("head_only") else context.plan.host_list
+        for host in record_hosts:
             call(session, host, "write", {"root": facts[host]["root"], "intent": key, "record": record})
     finally:
         session.close()
@@ -147,9 +156,11 @@ def verify_local(context, state):
     try:
         # Resolve in the operation's context before spawning verification threads.
         # OCI Relay can retain a registry pin by local Docker ID without a RepoDigest.
+        head_only = state.get("artifact", {}).get("head_only", False)
+        verification_hosts = context.plan.host_list[:1] if head_only else context.plan.host_list
         images = {
             host: resolve_distributed_image(state["image"], host, ssh_kwargs=ssh, session=session)
-            for host in context.plan.host_list
+            for host in verification_hosts
         }
 
         def verify_host(host, rank):
@@ -186,6 +197,8 @@ def verify_local(context, state):
                 "--trust-store",
                 f"{ROOT}/public/{key}/trust.toml",
             ]
+            if state.get("artifact", {}).get("combined"):
+                argv += ["--tensor-parallel", str(len(context.plan.host_list))]
             if len(context.plan.host_list) > 1:
                 argv += ["--rank", str(rank)]
             result = session.execute(host, argv, timeout=7200)
@@ -193,7 +206,9 @@ def verify_local(context, state):
                 raise RuntimeError(f"{host}: local core native verification failed: " + result.stderr.decode(errors="replace"))
             _validate_inspection(json.loads(result.stdout), len(context.plan.host_list), rank)
 
-        _parallel(session, context.plan.host_list, verify_host)
+        _parallel(session, context.plan.host_list, lambda host, rank: verify_host(
+            context.plan.host_list[0] if head_only else host, rank,
+        ))
     finally:
         session.close()
     return state

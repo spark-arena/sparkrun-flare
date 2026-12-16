@@ -204,3 +204,39 @@ def test_export_preplaced_extensionless_primary_uses_runtime_path(tmp_path, monk
     monkeypatch.setattr(adapter, "export_bundle", exporter)
     assert adapter.export_existing(operation, {}, "/exported/core") == {"path": "/exported/core"}
     assert exporter.call_args.args[1] == "/cores/preplaced/packed-core"
+
+
+def test_portable_combined_export_preserves_both_deployment_closures(tmp_path, monkeypatch):
+    source = payload(tmp_path)
+    (source / "tp3-only.bin").write_bytes(b"TP3 payload")
+    (source / "tp4-only.bin").write_bytes(b"TP4 payload")
+    selections = []
+
+    def verify(command, **kwargs):
+        tp, rank = int(command[-2]), int(command[-1])
+        selections.append((tp, rank))
+        primary = Path(command[-4])
+        assert (primary.parent / f"tp{tp}-only.bin").is_file()
+        return SimpleNamespace(returncode=0, stdout=json.dumps({**plan(), "files": [f"tp{tp}-only.bin"],
+            "tensor_parallel": tp, "rank": rank, "tensor_parallel_sizes": [3, 4]}).encode())
+
+    monkeypatch.setattr(portable.subprocess, "run", verify)
+    target = tmp_path / "export"
+    portable.bundle({"source": str(source / "model.safetensors"), "profiles": [str(source / "publisher.json")],
+                     "output": str(target), "world": 3, "image": "verifier:fixed", "tensor_parallel_sizes": [3, 4]})
+    expected = [(tp, rank) for tp in (3, 4) for rank in range(tp)]
+    assert selections == expected + expected
+    assert (target / "tp3-only.bin").is_file() and (target / "tp4-only.bin").is_file()
+
+
+def test_publication_verifies_every_combined_tp_rank(tmp_path, monkeypatch):
+    selections = []
+    def verify(command, **kwargs):
+        tp, rank = int(command[-2]), int(command[-1])
+        selections.append((tp, rank))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({**plan(), "tensor_parallel": tp, "rank": rank,
+                                                               "tensor_parallel_sizes": [3, 4]}).encode())
+    monkeypatch.setattr(publishing.subprocess, "run", verify)
+    result = publishing.verify(tmp_path, tmp_path / "publisher.json", [3, 4])
+    assert selections == [(tp, rank) for tp in (3, 4) for rank in range(tp)]
+    assert len(result) == 7

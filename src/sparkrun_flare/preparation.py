@@ -192,7 +192,14 @@ def _helper(operation, settings):
 
 
 def _checked(session, host, argv, *, timeout=60):
-    result = session.execute(host, list(argv), timeout=timeout)
+    arguments = list(argv)
+    kwargs = {"timeout": timeout}
+    if (arguments[:2] == ["python3", "-c"] and len(arguments) == 5
+            and arguments[2] == files("sparkrun_flare").joinpath("_prepare_host.py").read_text()):
+        # Manifests can exceed Linux's per-argument limit. Stream finite helper
+        # settings through stdin; capture commands retain their duplex adapter.
+        kwargs["input_data"] = arguments.pop().encode()
+    result = session.execute(host, arguments, **kwargs)
     if result.returncode:
         raise RuntimeError(f"{host}: {result.stderr.decode(errors='replace').strip() or 'command failed'}")
     return result.stdout
@@ -226,7 +233,8 @@ def _capture(session, host, argv, timeout):
         result = process.wait(timeout=timeout)
         reader.join()
         if result:
-            raise RuntimeError(f"{host}: {b''.join(errors).decode(errors='replace').strip() or 'preparation failed'}")
+            detail = b"".join(errors).decode(errors="replace").strip()
+            raise RuntimeError(f"{host}: preparation process exited {result}" + (f": {detail}" if detail else ""))
         return json.loads(stdout) if stdout.strip() else None
     finally:
         process.close()
@@ -345,6 +353,14 @@ def execute_preparation(plan, session, *, timeout=7200, reuse=False, offline=Fal
         identities = []
         for rank, inspector in enumerate(plan.inspectors):
             identities.append(_validate_inspection(json.loads(_checked(session, head, inspector, timeout=timeout)), len(plan.hosts), rank))
+        if settings.get("head_only"):
+            # Group members are inputs to CPU assembly on rank zero. Their full
+            # closures were verified there above; distribute only the final core.
+            if settings.get("fingerprint"):
+                _checked(session, head, _helper("stamp", {**settings, "manifest": expected}))
+            _checked(session, head, _helper("publish", settings))
+            report("Group member retained on preparation head at " + settings["target"])
+            return
         report("Distributing and verifying the complete prepared package")
         if len(plan.hosts) > 1:
             _parallel(session, plan.hosts[1:], lambda peer, rank: _copy(session, head, peer, settings["stage"] + "/package", timeout))

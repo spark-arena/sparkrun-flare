@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -29,18 +30,35 @@ def manifest(directory):
 
 def verify(source, profile, world, primary="model.safetensors"):
     plans = []
-    for rank in range(world):
-        result = subprocess.run(
-            ["sparkrun-flare-core", "verify", str(source / primary), str(profile), str(world), str(rank)],
-            capture_output=True,
-            timeout=86400,
-        )
-        if result.returncode:
-            raise RuntimeError("publication verification failed: " + result.stderr.decode(errors="replace")[-8192:])
-        plans.append(json.loads(result.stdout))
+    worlds = sorted(set(world if isinstance(world, list) else [world]))
+    for tp in worlds:
+        for rank in range(tp):
+            result = subprocess.run(
+                ["sparkrun-flare-core", "verify", str(source / primary), str(profile), str(tp), str(rank)],
+                capture_output=True, timeout=86400,
+            )
+            if result.returncode:
+                raise RuntimeError("publication verification failed: " + result.stderr.decode(errors="replace")[-8192:])
+            value = json.loads(result.stdout)
+            plans.append(value)
+            for size in value.get("tensor_parallel_sizes", []):
+                if size not in worlds:
+                    worlds.append(size)
     if len({(p["core_id"], p["envelope_sha256"]) for p in plans}) != 1:
         raise ValueError("publication rank identities differ")
     return plans
+
+
+def copy_documents(source, bundle):
+    """Preserve supplied publication documents independently of native payload promotion."""
+    for name in ("README.md", "LICENSE.model.md", "THIRD_PARTY_NOTICES.md", "qualification.json", "third-party-notices.tar.gz"):
+        path = source / name
+        if path.is_file():
+            shutil.copyfile(path, bundle / name)
+    for name in ("licenses", "notices", "docs"):
+        path = source / name
+        if path.is_dir():
+            shutil.copytree(path, bundle / name, dirs_exist_ok=True)
 
 
 def stage(settings):
@@ -58,8 +76,29 @@ def stage(settings):
     source_profile = json.loads(profile_path.read_text())
     if not isinstance(source_profile, list) or len(source_profile) != 1:
         raise ValueError("publication requires exactly one source public signing profile")
-    source_plans = verify(source, profile_path, settings["world"], settings.get("primary", "model.safetensors"))
     fingerprint = hashlib.sha256(publisher.public_key).hexdigest()
+    if settings.get("expected_fingerprint") and fingerprint != settings["expected_fingerprint"]:
+        raise ValueError("signing key differs from the recipe's expected publisher fingerprint")
+    declared = settings.get("provenance") or {}
+    if not declared and (source / "sparkrun-artifact.json").is_file():
+        declared = json.loads((source / "sparkrun-artifact.json").read_text())
+    membership = declared.get("combined")
+    if not membership and isinstance(declared.get("source"), dict):
+        membership = declared["source"].get("combined")
+    if membership:
+        settings = {**settings, "world": membership["tensor_parallel_sizes"]}
+    source_plans = verify(source, profile_path, settings["world"], settings.get("primary", "model.safetensors"))
+    # A complete bundle already signed by this production identity needs no
+    # promotion. Verify its full inventory and preserve its exact bytes/docs.
+    if source_profile == profile and (source / "sparkrun-manifest.json").is_file():
+        provenance = json.loads((source / "sparkrun-artifact.json").read_text())
+        if (provenance.get("repository") == settings["repo"]
+                and all(p.get("official_source") == publisher.official_source for p in source_plans)):
+            if json.loads((source / "sparkrun-manifest.json").read_text()) != manifest(source):
+                raise ValueError("source publication integrity mismatch")
+            if not (source_plans[0].get("license") or {}).get("name"):
+                raise ValueError("signed core has no checkpoint license")
+            return source, fingerprint
     identity = {
         "source_profile": source_profile,
         "provenance": settings.get("provenance"),
@@ -109,15 +148,18 @@ def stage(settings):
                     "selection": plans,
                 }
                 (bundle / "sparkrun-artifact.json").write_text(json.dumps(provenance, sort_keys=True, indent=2) + "\n")
-                (bundle / "LICENSE.model.md").write_text(
-                    "Checkpoint license: " + license["name"] + "\n\n" + (license.get("link") or "") + "\n"
-                )
-                (bundle / "README.md").write_text(
-                    "# Prepared Flare core\n\nCheckpoint license: "
-                    + license["name"]
-                    + "\n\nSee `sparkrun-artifact.json` for signed selection and preparation provenance, "
-                    "`publisher.json` for the public signer, and `sparkrun-manifest.json` for every file checksum.\n"
-                )
+                copy_documents(source, bundle)
+                if not (bundle / "LICENSE.model.md").exists():
+                    (bundle / "LICENSE.model.md").write_text(
+                        "Checkpoint license: " + license["name"] + "\n\n" + (license.get("link") or "") + "\n"
+                    )
+                if not (bundle / "README.md").exists():
+                    (bundle / "README.md").write_text(
+                        "# Prepared Flare core\n\nCheckpoint license: "
+                        + license["name"]
+                        + "\n\nSee `sparkrun-artifact.json` for signed selection and preparation provenance, "
+                        "`publisher.json` for the public signer, and `sparkrun-manifest.json` for every file checksum.\n"
+                    )
                 (bundle / "sparkrun-manifest.json").write_text(json.dumps(manifest(bundle), sort_keys=True, indent=2) + "\n")
                 libc = ctypes.CDLL(None, use_errno=True)
                 rename = libc.renameat2

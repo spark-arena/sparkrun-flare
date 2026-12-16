@@ -87,7 +87,7 @@ def inventory(context):
     return facts
 
 
-def artifact_key(recipe, facts, image, *, preparation_image, hosts=None, overrides=None):
+def artifact_key(recipe, facts, image, *, preparation_image, hosts=None, overrides=None, capture_layout=None):
     prepare = (recipe.plugin_item("flare") or {}).get("prepare", {})
     identity = {
         "format": 2,
@@ -102,6 +102,8 @@ def artifact_key(recipe, facts, image, *, preparation_image, hosts=None, overrid
             key: recipe.build_config_chain(overrides).get(key) for key in ("tensor_parallel", "package_filename", "roce_ring", "roce_chain")
         },
     }
+    if capture_layout:
+        identity["capture_layout"] = capture_layout
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:32]
 
 
@@ -230,12 +232,18 @@ class ManagedSession:
             mapped = self.mapped(host, settings)
             if argv[-2] == "run":
                 mapped["argv"] = self.docker(host, settings["argv"], gpu=True)
+                if settings.get("export_destination"):
+                    mapped["export_destination"] = settings["export_destination"]
             return [*argv[:-1], json.dumps(mapped)]
         if argv[0] in ("ignition", "flare"):
             return self.docker(host, argv)
         return self.mapped(host, argv)
 
     def execute(self, host, argv, **kwargs):
+        if (argv[:2] == ["python3", "-c"] and len(argv) == 4 and kwargs.get("input_data") is not None
+                and argv[2] == files("sparkrun_flare").joinpath("_prepare_host.py").read_text()):
+            settings = json.loads(kwargs["input_data"])
+            kwargs["input_data"] = json.dumps(self.mapped(host, settings)).encode()
         return self.session.execute(host, self.command(host, argv), **kwargs)
 
     def open_process(self, host, argv):
@@ -290,7 +298,8 @@ def prepare_managed(context, facts, image, *, source_settings=None):
 
     prep_image = build_flare_image(context, build)
     stage_auxiliary_image(context, prep_image)
-    key = artifact_key(recipe, facts, image, preparation_image=prep_image, hosts=hosts, overrides=context.options.overrides)
+    layout = (context.options.strategy_options or {}).get("flare_capture_layout")
+    key = artifact_key(recipe, facts, image, preparation_image=prep_image, hosts=hosts, overrides=context.options.overrides, capture_layout=layout)
     state = {"managed": True, "facts": facts, "key": key, "image": image, "preparation_image": prep_image}
     if (context.options.strategy_options or {}).get("flare_rebuild"):
         key = uuid.uuid4().hex
@@ -376,8 +385,28 @@ def prepare_managed(context, facts, image, *, source_settings=None):
             },
         )
         plan.settings["managed"] = True
+        if layout:
+            from .combined import capture_arguments
+
+            destination = ROOT + "/groups/" + layout["group"] + "/" + key + "/core"
+            flags = capture_arguments(layout, destination)
+            command = list(plan.commands[0])
+            index = command.index("--")
+            command[index:index] = flags
+            from dataclasses import replace
+
+            plan = replace(plan, commands=(tuple(command), *plan.commands[1:]))
+            plan.settings["export_destination"] = destination
+            plan.settings["head_only"] = True
 
         def fetch_checkpoint():
+            if layout:
+                result = base.execute(
+                    hosts[0], session.docker(hosts[0], ["python", "-c",
+                        files("sparkrun_flare").joinpath("_combined_container.py").read_text(), "check"]), timeout=60,
+                )
+                if result.returncode:
+                    raise RuntimeError("preparation image does not support combined capture: " + result.stderr.decode(errors="replace")[-8192:])
             logger.info("Ensuring the pinned HF checkpoint is cached on preparation head %s", hosts[0])
             command = session.docker(
                 hosts[0],

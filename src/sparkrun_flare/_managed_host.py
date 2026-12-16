@@ -51,6 +51,16 @@ def probe(settings):
     return result
 
 
+def idle(settings):
+    jobs = subprocess.run(
+        ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits"],
+        capture_output=True, text=True, check=True, timeout=20,
+    )
+    if jobs.stdout.strip():
+        raise RuntimeError("GPU compute processes are active; stop them before explicit preparation")
+    return {"idle": True}
+
+
 def seed(settings):
     root, key = Path(settings["root"]), settings["key"]
     if root.is_symlink():
@@ -129,7 +139,7 @@ if __name__ == "__main__":
         if sys.argv[1] == "lease":
             lease(json.loads(sys.argv[2]))
             sys.exit(0)
-        operation = {"probe": probe, "seed": seed, "trust": trust, "port": port, "scrub": scrub}[sys.argv[1]]
+        operation = {"probe": probe, "idle": idle, "seed": seed, "trust": trust, "port": port, "scrub": scrub}[sys.argv[1]]
         result = operation(json.load(sys.stdin))
         print(json.dumps(result))
     except Exception as error:

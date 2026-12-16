@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import errno
 import hashlib
@@ -89,12 +90,15 @@ def run(settings):
         # Ignition's export command prints the exact immutable entry it published.
         # Never select a moving cache default or search for the newest directory.
         entries = []
+        prefix = "Exported core: " if settings.get("export_destination") else "Exported cache entry: "
         with stdout.open() as exported:
             for line in exported:
-                if line.startswith("Exported cache entry: "):
-                    entries.append(line.removeprefix("Exported cache entry: ").rstrip("\r\n"))
+                if line.startswith(prefix):
+                    entries.append(line.removeprefix(prefix).rstrip("\r\n"))
         if len(entries) != 1 or not Path(entries[0]).is_absolute():
             raise RuntimeError(f"Ignition did not report exactly one absolute exported cache entry; log: {log}")
+        if settings.get("export_destination") and entries[0] != settings["export_destination"]:
+            raise RuntimeError("Ignition reported a different group export destination")
         return {"cache_entry": entries[0]}
 
 
@@ -134,20 +138,28 @@ def materialize(settings):
 
 def manifest(settings):
     root = Path(settings["root"]) if "root" in settings else Path(settings["stage"]) / "package"
-    entries = {}
+    paths = []
     for path in sorted(root.rglob("*")):
         if path.is_symlink():
             raise RuntimeError(f"package must be self-contained; external symlink: {path}")
         if path.name == ".sparkrun-flare.json" and path.parent == root:
             continue
         if path.is_file():
-            digest = hashlib.sha256()
-            with path.open("rb") as source:
-                for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
-                    digest.update(chunk)
-            entries[str(path.relative_to(root))] = {"size": path.stat().st_size, "sha256": digest.hexdigest()}
+            paths.append(path)
         elif not path.is_dir():
             raise RuntimeError(f"unexpected package file type: {path}")
+
+    def fingerprint(path):
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
+                digest.update(chunk)
+        return str(path.relative_to(root)), {"size": path.stat().st_size, "sha256": digest.hexdigest()}
+
+    # Large cores contain independent immutable payload files. Bound parallel
+    # reads to four files with 8 MiB chunks, preserving the receipt format.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        entries = dict(pool.map(fingerprint, paths))
     if settings["filename"] not in entries:
         raise RuntimeError("Ignition did not produce the requested primary file")
     return entries
@@ -212,7 +224,7 @@ def cached(settings):
 
 
 def main():
-    settings = json.loads(sys.argv[2])
+    settings = json.loads(sys.argv[2]) if len(sys.argv) > 2 else json.load(sys.stdin)
     operation = {
         "preflight": preflight,
         "stage": stage,

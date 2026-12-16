@@ -65,6 +65,8 @@ def export_bundle(operation, source, profiles, image, output, provenance):
             "world": len(operation.plan.host_list),
             "provenance": provenance,
         }
+        if provenance.get("combined"):
+            settings["tensor_parallel_sizes"] = provenance["combined"]["tensor_parallel_sizes"]
         result = session.execute(
             host,
             ["python3", "-c", files("sparkrun_flare").joinpath("_portable_host.py").read_text()],

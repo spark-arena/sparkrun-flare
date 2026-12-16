@@ -9,10 +9,12 @@ def build_command():
     from sparkrun.plugins import cli_context
     from . import operations
 
-    def common(function):
+    def common(function=None, *, multiple=False):
+        if function is None:
+            return lambda function: common(function, multiple=multiple)
         for option in reversed(
             [
-                click.argument("recipe"),
+                click.argument("recipes", nargs=-1, required=True) if multiple else click.argument("recipe"),
                 click.option("--hosts", help="Comma-separated hosts in rank order."),
                 click.option("--cluster", help="Named Sparkrun cluster."),
                 click.option("--tensor-parallel", "--tp", type=click.IntRange(min=1)),
@@ -89,17 +91,24 @@ def build_command():
         """Inspect, prepare, run, export and publish Flare cores."""
 
     @flare.command()
-    @common
+    @common(multiple=True)
     @click.option("--from-source", is_flag=True, help="Use local capture requirements instead of a published core.")
     @click.option("--rebuild", is_flag=True, help="Capture a fresh immutable local core.")
     @click.option("--timeout", type=click.IntRange(min=1))
     @click.option("--rendezvous", help="Legacy host-tools adapter only; managed recipes discover the head automatically.")
     @checked
-    def prepare(ctx, from_source, rebuild, timeout, rendezvous, **values):
+    def prepare(ctx, from_source, rebuild, timeout, rendezvous, recipes, **values):
         """Ensure a verified local core is ready, without starting inference."""
+        values["recipe"] = recipes[0]
         sctx, options, as_json = inputs(
             ctx, values, source="prepare" if from_source or rebuild else "auto", rebuild=rebuild, timeout=timeout
         )
+        if len(recipes) > 1:
+            if rendezvous:
+                raise ValueError("multi-recipe preparation discovers rendezvous automatically")
+            from .multi_prepare import prepare as prepare_many
+
+            return emit(prepare_many(options, recipes, sctx=sctx), as_json)
         from ._compat import resolve_recipe
 
         recipe = resolve_recipe(options.recipe, sctx=sctx, offline=bool(options.offline))
@@ -163,13 +172,13 @@ def build_command():
 
     @flare.command()
     @common
-    @click.option("--repo", required=True, help="Destination HF model repository (ORG/NAME).")
+    @click.option("--repo", help="Destination HF model repository (ORG/NAME); defaults to flare.download.repository.")
     @click.option("--artifact", help="Existing standalone bundle on the first selected host; otherwise use its local capture record.")
     @click.option(
-        "--signing-key", type=click.Path(exists=True, dir_okay=False), required=True, help="Private Ed25519 PEM key on this controller."
+        "--signing-key", type=click.Path(exists=True, dir_okay=False), help="Override the locally configured publisher signing key."
     )
-    @click.option("--namespace", required=True)
-    @click.option("--publisher-name", required=True)
+    @click.option("--namespace", help="Publisher namespace; defaults to flare.download.publisher_namespace.")
+    @click.option("--publisher-name", help="Override the locally configured publisher name.")
     @click.option(
         "--passphrase-file",
         type=click.Path(exists=True, dir_okay=False),
@@ -179,21 +188,9 @@ def build_command():
     @checked
     def publish(ctx, repo, artifact, signing_key, namespace, publisher_name, passphrase_file, create_repo, **values):
         """Sign and publish an existing core; never capture or start inference."""
-        from .publishing import publish as publish_core, private_file
+        from .publishing import publish as publish_core
 
         sctx, options, as_json = inputs(ctx, values, source="local")
-        secret = None
-        if not options.dry_run:
-            key = private_file(signing_key)
-            if key.startswith(b"-----BEGIN ENCRYPTED PRIVATE KEY-----"):
-                password = (
-                    private_file(passphrase_file).rstrip(b"\r\n")
-                    if passphrase_file
-                    else click.prompt("Signing-key passphrase", hide_input=True).encode()
-                )
-            else:
-                password = None
-            secret = {"key": key, "password": password}
         emit(
             publish_core(
                 options,
@@ -201,7 +198,8 @@ def build_command():
                 artifact=artifact,
                 namespace=namespace,
                 name=publisher_name,
-                secret=secret,
+                signing_key=signing_key,
+                passphrase_file=passphrase_file,
                 create_repo=create_repo,
                 sctx=sctx,
             ),

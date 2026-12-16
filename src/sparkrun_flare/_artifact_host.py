@@ -1,5 +1,6 @@
 """Private host-local records and portable exports for verified Flare cores."""
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -64,16 +65,23 @@ def check(settings):
         raise RuntimeError("local artifact cannot be a symlink")
     receipt = json.loads((package / ".sparkrun-flare.json").read_text())
     expected = receipt.get("manifest", {})
-    actual = {}
-    for path in package.rglob("*"):
+    paths = []
+    for path in sorted(package.rglob("*")):
         if path.is_symlink() or (not path.is_file() and not path.is_dir()):
             raise RuntimeError("local artifact contains a symlink or special file")
         if path.is_file() and path != package / ".sparkrun-flare.json":
-            digest = hashlib.sha256()
-            with path.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-                    digest.update(chunk)
-            actual[str(path.relative_to(package))] = {"size": path.stat().st_size, "sha256": digest.hexdigest()}
+            paths.append(path)
+
+    def fingerprint(path):
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                digest.update(chunk)
+        return str(path.relative_to(package)), {"size": path.stat().st_size, "sha256": digest.hexdigest()}
+
+    # Match preparation's bounded file hashing without changing receipt bytes.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        actual = dict(pool.map(fingerprint, paths))
     if not expected or expected != actual:
         raise RuntimeError("local artifact integrity mismatch")
     return value

@@ -263,6 +263,13 @@ def _resolve_source(context, receipts):
             or bool(context.plan.offline and context.plan.offline.offline)
         )
     )
+    pinned = (context.options.strategy_options or {}).get("flare_resolved_source")
+    if pinned:
+        if cached and any(cached["source"].get(key) != pinned.get(key) for key in (
+            "git_url", "git_revision", "recipes_git_url", "recipes_git_revision",
+        )):
+            raise ValueError("cached group capture uses different source revisions; use --rebuild")
+        return {**settings, **pinned, **({"_local_artifact": cached, "_prefer_local": True} if cached else {})}
     if cached is not None and source_mode(context) != "published":
         return {**settings, **cached["source"], "_local_artifact": cached, "_prefer_local": prefer_local}
     if recipe.container and not is_managed(recipe):

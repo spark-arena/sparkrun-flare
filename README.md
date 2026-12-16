@@ -363,6 +363,44 @@ sparkrun flare publish recipe.yaml --cluster lab --trust --repo owner/core \
   --signing-key /secure/publisher.pem --namespace owner --publisher-name 'Owner'
 ```
 
+Prepare compatible recipes together to produce one local multi-deployment core:
+
+```sh
+sparkrun flare prepare tp4.yaml tp3.yaml --rebuild --trust --dry-run
+sparkrun flare prepare tp4.yaml tp3.yaml --rebuild --trust
+```
+
+Each recipe retains its own `flare.prepare` settings. For example, the TP4 base
+can capture `prefill_chunk_size: 8192` and its TP3 `include:` child can override
+that to `6144`. The group validates checkpoint, destination, signer, source pins,
+weight-affecting options, and ordered host placement before capture. Multiple
+recipes must select distinct TP sizes; `--tp` cannot override them as a group.
+Packed prefill must match across members because current upstream assigns it the
+`COMBINE` scope. Matching the HF destination alone never combines unrelated
+captures.
+
+Captures run sequentially with explicit per-recipe Ignition flags and one common
+LCM weight layout. A capability-checked adapter uses the pinned exporter's
+internal canonical-layout controls and Flare's native `payload_assemble_lcm`;
+it does not modify upstream source. Unsupported preparation images fail before
+capture instead of falling back to separate, unshared exports. Source revisions
+are resolved once for the group. GPUs on every selected host must be idle.
+
+Completed members remain separately cached for retries. Only after native
+assembly, complete transfer, and verification of every TP/rank does the plugin
+register the combined core for both normal recipe identities. Thus `flare run
+RECIPE --source local` selects that recipe's deployment from the same local core.
+Single-recipe preparation and automatic run fallback keep their existing scope.
+`--rebuild` deliberately recaptures all requested members; omit it to reuse
+verified matching work. No command silently recaptures siblings based solely on
+sharing a repository name.
+
+Portable export and publication preserve and verify all registered deployments.
+The CPU metadata helper reports the complete signed TP catalog so exporting a
+rank-filtered cache cannot silently omit another deployment's required files.
+Published-cache exports need all deployment payloads locally; missing bytes fail
+rather than trigger a capture or publish an incomplete core.
+
 Preparation records retain the exact serving/preparation images, resolved
 preparation source revisions, settings and ordered GPU identities. Subsequent
 local reuse checks these records before resolving moving engine/recipe main
@@ -377,13 +415,55 @@ exported offline, gathering already-cached peer payloads onto the first host.
 Export never downloads missing model bytes, captures, signs or uploads. Allow
 space for a full independent copy on the first host.
 
+The publish destination defaults to `flare.download.repository` in the recipe;
+`--repo` overrides it. If that field is absent, `--repo` is required. Publishing
+does not infer a destination from the top-level checkpoint `model`.
+
+The publisher namespace defaults to `flare.download.publisher_namespace`. Set up
+its display name and signing-key path once in your local Sparkrun config directory
+(usually `~/.config/sparkrun/flare/signing.json`, or below `SPARKRUN_CONFIG_DIR`):
+
+```json
+{
+  "version": 1,
+  "publishers": {
+    "owner": {
+      "name": "Owner",
+      "signing_key": "/secure/publisher.pem"
+    }
+  }
+}
+```
+
+Keep this file and the private key owner-only (`chmod 600`). Relative key paths
+are resolved against the directory containing `signing.json`; `~` is expanded.
+This signing configuration is separate from the download publisher trust store.
+`--namespace`, `--publisher-name`, and `--signing-key` override these defaults.
+The actual signing key must match the recipe's expected publisher fingerprint
+when publishing with that namespace. Changing namespace for the recipe's declared
+destination is rejected; use an explicit different destination for another publisher.
+
+With a default cluster and a recipe declaring its destination and publisher:
+
+```sh
+sparkrun flare publish recipe.yaml --create-repo
+# Preview destination and identity without reading the signing key or uploading.
+sparkrun flare publish recipe.yaml --dry-run
+```
+
+The standard published-core source/image path does not require general `--trust`;
+custom sources/images and recipe mounts retain the normal trust requirements.
+
 Publish operates on an existing capture record, or an explicit standalone
 bundle; it never captures or starts inference. A CPU-only preparation container
 promotes it to a production signer, preserves the signed checkpoint license,
 verifies every rank, and stages the public profile, provenance, license metadata
 and full SHA-256 manifest. Missing checkpoint license metadata is an error.
-Staged publications persist under the head's Flare cache for retries. The HF
-client preuploads/deduplicates large blobs, then makes one parent-guarded commit
+Supplied model cards, full model licenses, notice archives, qualification records,
+and `licenses/`, `notices/`, and `docs/` trees are preserved during promotion.
+An already production-signed bundle with the requested identity and repository
+is verified and uploaded without re-signing. Staged publications persist under
+the head's Flare cache for retries. The HF client preuploads/deduplicates large blobs, then makes one parent-guarded commit
 containing the complete publication. The result includes a commit-pinned
 `flare.download` mapping. `--create-repo` explicitly permits creation of a private
 repository; existing repository visibility is retained.
@@ -445,6 +525,10 @@ merge into a separate checkpoint config with hardlinked weights, and `env`, a
 mapping of environment names to single-line strings for preparation containers.
 Both affect the artifact identity. The original HF snapshot stays unchanged;
 `HOME`, HF cache environment variables, and `HF_TOKEN` remain managed.
+`compile_workers` controls Ignition's forward-compilation pool. PyTorch CUDA
+extensions can start a separate Ninja build late in preparation. On hosts with
+limited available memory, set `flare.prepare.env.MAX_JOBS` to `"1"` to compile
+those extensions serially.
 Do not repeat the source model in `flare.prepare.model`: use top-level `model`
 and `model_revision`. Host executable/config paths and a hard-coded rendezvous
 are unnecessary in managed recipes. Unknown settings are rejected.

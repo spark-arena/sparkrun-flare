@@ -64,7 +64,17 @@ def image_result(settings, row, message, *, pulled=None):
 def reused_serving_engine(settings, row):
     digests = registry_digests(settings, row)
     reference = settings.get("serving_base_image")
-    reference = reference if reference in digests else digests[0] if digests else row["Id"]
+    if digests:
+        reference = reference if reference in digests else digests[0]
+    else:
+        image_id = row["Id"]
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+            raise RuntimeError("compatible serving image has an invalid Docker image ID")
+        # Relay importers need a tag, not a daemon-local sha256: ID. Keep this
+        # alias separate from the requested helper/build-identity tag.
+        repository = settings["image"].rsplit(":", 1)[0]
+        reference = repository + ":engine-" + image_id.removeprefix("sha256:")
+        command(["docker", "image", "tag", image_id, reference])
     progress("serving_reused", "Reusing the compatible serving image unchanged; no extra capacity metadata is required")
     return {
         "image": reference,
@@ -158,7 +168,7 @@ def select_serving_base(settings, *, registry_only=False):
             for image_id in dict.fromkeys(images.stdout.splitlines()):
                 row = inspect(image_id)
                 if compatible_serving_base(row, settings):
-                    progress("serving_base", "Reusing the resident serving engine; only helper/notices need augmentation")
+                    progress("serving_base", "Found a compatible resident serving engine; checking helper requirements")
                     return row
     if settings.get("offline"):
         return None

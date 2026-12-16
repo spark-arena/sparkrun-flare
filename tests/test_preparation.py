@@ -56,16 +56,19 @@ class LocalHosts(SshHostSession):
 
     def command(self, host, arguments):
         args = [self.mapped(host, arg) for arg in arguments]
-        if args[:2] == ["python3", "-c"]:
+        if args[:2] == ["python3", "-c"] and len(args) == 5:
             args[-1] = json.dumps(self.mapped(host, json.loads(args[-1])))
         return args
 
     def execute(self, host, arguments, **kwargs):
         if arguments[:2] == ["python3", "-c"]:
-            operation = arguments[-2]
+            operation = arguments[-1] if len(arguments) == 4 else arguments[-2]
+            settings = json.loads(kwargs["input_data"] if len(arguments) == 4 else arguments[-1])
+            if len(arguments) == 4:
+                kwargs["input_data"] = json.dumps(self.mapped(host, settings)).encode()
             self.events.append((host, operation))
             if operation == "preflight":
-                target = Path(self.mapped(host, json.loads(arguments[-1])["target"]))
+                target = Path(self.mapped(host, settings["target"]))
                 if target.exists():
                     return HostCommandResult(host, 1, stderr=b"output already exists")
                 return HostCommandResult(
@@ -76,7 +79,7 @@ class LocalHosts(SshHostSession):
                     ).encode(),
                 )
             if operation == "manifest" and host == "peer" and self.corrupt:
-                stage = self.mapped(host, json.loads(arguments[-1])["stage"])
+                stage = self.mapped(host, settings["stage"])
                 (Path(stage) / "package/weights.safetensors").write_bytes(b"corrupted")
             if operation == self.failure:
                 return HostCommandResult(host, 1, stderr=b"injected host failure")
@@ -370,3 +373,43 @@ def test_invalid_deepseek_capture_settings_fail_before_execution(prepare_recipe,
 
     with pytest.raises(RecipeError):
         prepare_recipe(**options)
+
+
+def test_group_member_keeps_full_export_on_head_only(tmp_path, prepare_recipe, fake_tools):
+    plan = plan_preparation(prepare_recipe(3, **fake_tools), ["head", "peer", "p2"], rendezvous="10.0.0.1:29630")
+    plan.settings["head_only"] = True
+    session = LocalHosts(tmp_path)
+    execute_preparation(plan, session, report=lambda _: None)
+    assert (tmp_path / "head/packages/new/model.safetensors").is_file()
+    for host in ("peer", "p2"):
+        assert not (tmp_path / host / "packages/new").exists()
+    assert [host for host, action in session.events if action == "publish"] == ["head"]
+
+
+@pytest.mark.parametrize("diagnostic", ["", "connection lost"])
+def test_capture_preserves_failure_exit_code(diagnostic):
+    import io
+    from sparkrun_flare.preparation import _capture
+
+    class Process:
+        stdin = io.BytesIO()
+        stdout = io.BytesIO()
+        stderr = io.BytesIO(diagnostic.encode())
+        closed = False
+
+        def wait(self, timeout):
+            return 255
+
+        def close(self):
+            self.closed = True
+
+    process = Process()
+
+    class Session:
+        def open_process(self, host, argv):
+            return process
+
+    with pytest.raises(RuntimeError, match="peer: preparation process exited 255") as error:
+        _capture(Session(), "peer", ["capture"], 10)
+    assert diagnostic in str(error.value)
+    assert process.closed

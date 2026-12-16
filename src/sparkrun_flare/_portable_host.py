@@ -60,34 +60,40 @@ def bundle(settings):
 
         def verify(primary, selected_profile):
             plans = []
-            for rank in range(settings["world"]):
-                command = [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "--network",
-                    "none",
-                    "--user",
-                    f"{os.getuid()}:{os.getgid()}",
-                    "--mount",
-                    f"type=bind,src={source.parent},dst={source.parent},readonly",
-                    "--mount",
-                    f"type=bind,src={temporary},dst={temporary},readonly",
-                    "--mount",
-                    "type=bind,src=/etc/passwd,dst=/etc/passwd,readonly",
-                    "--entrypoint",
-                    "sparkrun-flare-core",
-                    settings["image"],
-                    "verify",
-                    str(primary),
-                    str(selected_profile),
-                    str(settings["world"]),
-                    str(rank),
-                ]
-                result = subprocess.run(command, capture_output=True, timeout=settings.get("timeout", 14400))
-                if result.returncode:
-                    raise RuntimeError("existing core verification failed: " + result.stderr.decode(errors="replace")[-8192:])
-                plans.append(json.loads(result.stdout))
+            worlds = sorted(set(settings.get("tensor_parallel_sizes", [settings["world"]])))
+            for tp in worlds:
+                for rank in range(tp):
+                    command = [
+                        "docker",
+                        "run",
+                        "--rm",
+                        "--network",
+                        "none",
+                        "--user",
+                        f"{os.getuid()}:{os.getgid()}",
+                        "--mount",
+                        f"type=bind,src={source.parent},dst={source.parent},readonly",
+                        "--mount",
+                        f"type=bind,src={temporary},dst={temporary},readonly",
+                        "--mount",
+                        "type=bind,src=/etc/passwd,dst=/etc/passwd,readonly",
+                        "--entrypoint",
+                        "sparkrun-flare-core",
+                        settings["image"],
+                        "verify",
+                        str(primary),
+                        str(selected_profile),
+                        str(tp),
+                        str(rank),
+                    ]
+                    result = subprocess.run(command, capture_output=True, timeout=settings.get("timeout", 14400))
+                    if result.returncode:
+                        raise RuntimeError("existing core verification failed: " + result.stderr.decode(errors="replace")[-8192:])
+                    value = json.loads(result.stdout)
+                    plans.append(value)
+                    for size in value.get("tensor_parallel_sizes", []):
+                        if size not in worlds:
+                            worlds.append(size)
             return plans
 
         plans = verify(source, profile)

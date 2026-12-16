@@ -109,7 +109,8 @@ def test_publish_sends_secrets_only_on_stdin_and_cleans_owned_container(self_rec
     options = RunOptions(recipe=recipe, trust=True)
     ctx = ExecutionContext(options=options, plan=Plan(recipe, ("head",)), sctx=None)
     monkeypatch.setattr(publishing.operations, "context", lambda *a, **kw: ctx)
-    monkeypatch.setattr(publishing, "require_preparation_trust", lambda *a: None)
+    trust = Mock()
+    monkeypatch.setattr(publishing, "require_preparation_trust", trust)
     monkeypatch.setattr(
         publishing, "inventory", lambda *a: {"head": {"root": "/private-cache", "uid": 1000, "gid": 1000, "platform": "linux/arm64"}}
     )
@@ -136,6 +137,7 @@ def test_publish_sends_secrets_only_on_stdin_and_cleans_owned_container(self_rec
         create_repo=False,
         sctx=None,
     )
+    trust.assert_called_once_with(ctx)
     call = session.execute.call_args_list[0]
     command, settings = call.args[1], json.loads(call.kwargs["input_data"])
     assert b"private-signing-key" == base64.b64decode(settings["key"])

@@ -33,8 +33,8 @@ class Hosts(SshHostSession):
 
     def execute(self, host, argv, **kwargs):
         self.events.append((host, argv))
-        if argv[:2] == ["python3", "-c"] and len(argv) == 5 and argv[-2] == "preflight":
-            settings = json.loads(argv[-1])
+        if argv[:2] == ["python3", "-c"] and len(argv) == 4 and argv[-1] == "preflight":
+            settings = json.loads(kwargs["input_data"])
             assert settings["managed"]
             assert Path(settings["config"]).is_file()
             if Path(settings["target"]).exists():

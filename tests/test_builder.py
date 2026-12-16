@@ -615,4 +615,36 @@ def test_containerd_local_build_digest_is_not_reported_as_a_registry_publication
     result = _build_host.build(settings)
     assert result["image"] == settings["image"]
     assert "pulls" not in json.loads(path.read_text())
-    assert _build_host.reused_serving_engine(settings, row)["image"] == row["Id"]
+    reference = _build_host.reused_serving_engine(settings, row)["image"]
+    assert reference == repository + ":engine-" + row["Id"].removeprefix("sha256:")
+    assert json.loads(path.read_text())["images"][reference] == row
+
+
+def test_reused_local_engine_has_transferable_tag_without_changing_image(build_fixture):
+    settings, path, _ = build_fixture
+    row = registry_image(settings)
+    row["RepoDigests"] = []
+    original = json.loads(json.dumps(row))
+    path.write_text(json.dumps({"images": {"old-helper:cached":row}, "builds":[]}))
+    result = _build_host.reused_serving_engine(settings, row)
+    assert not result["image"].startswith("sha256:") and "@" not in result["image"]
+    state = json.loads(path.read_text())
+    assert state["images"][result["image"]] == original
+    assert settings["image"] not in state["images"]
+    assert state["builds"] == []
+
+
+def test_reused_published_engine_retains_registry_pin_without_retagging(build_fixture, monkeypatch):
+    settings, _, _ = build_fixture
+    row = registry_image(settings)
+    monkeypatch.setattr(_build_host, "command", lambda *a, **k: pytest.fail("published pin should not be retagged"))
+    assert _build_host.reused_serving_engine(settings, row)["image"] == row["RepoDigests"][0]
+
+
+def test_reused_local_engine_rejects_invalid_identity_before_tagging(build_fixture, monkeypatch):
+    settings, _, _ = build_fixture
+    row = registry_image(settings)
+    row.update(Id="sha256:invalid", RepoDigests=[])
+    monkeypatch.setattr(_build_host, "command", lambda *a, **k: pytest.fail("invalid identity must not be tagged"))
+    with pytest.raises(RuntimeError, match="invalid Docker image ID"):
+        _build_host.reused_serving_engine(settings, row)
