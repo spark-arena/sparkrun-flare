@@ -277,11 +277,14 @@ def test_metadata_does_not_fall_back_on_non_404_errors(tmp_path, hf_server, monk
 
     monkeypatch.setattr(host, "build_opener", lambda *args: Opener())
     monkeypatch.setattr(host, "native", lambda *args: pytest.fail("failed acquisition cannot reach native planning"))
-    error_type = RuntimeError if code in (401, 403) else host.NetworkFailure
+    monkeypatch.setattr(host.time, "sleep", lambda delay: None)
+    error_type = RuntimeError if code in (401, 403, 429) else host.NetworkFailure
     message = f"authorization denied: HTTP {code}" if code in (401, 403) else f"HF HTTP {code}"
+    if code == 429:
+        message = "rate-limit retries exhausted"
     with pytest.raises(error_type, match=message):
         host.metadata(item)
-    assert len(requests) == 1 and "/resolve/" + item["revision"] + "/publisher.json" in requests[0]
+    assert len(requests) == (6 if code == 429 else 1) and "/resolve/" + item["revision"] + "/publisher.json" in requests[0]
 
 
 def test_missing_core_does_not_fall_back_to_main(tmp_path, hf_server, monkeypatch):
@@ -513,3 +516,166 @@ def test_published_core_verifier_uses_each_hosts_resident_image(self_recipe, mon
     state = download.prepare_published(ctx, {host: {"uid": 1000, "gid": 1000} for host in installed}, remote)
     assert state["image"] == remote and seen == set(installed)
     assert {host: settings["native"][-1] for host, settings in accepted.call_args.args[2].items()} == installed
+
+
+def test_large_rank_relay_settings_use_stdin_and_preserve_binary_payload(tmp_path, hf_server):
+    endpoint, data, _ = hf_server
+    data['rank-1.safetensors'] = bytes(range(256)) * 8192
+    source = settings(tmp_path / 'head', endpoint)
+    peer = settings(tmp_path / 'peer', 'http://127.0.0.1:1', rank=1)
+    manifest = [f'weights/shard-{i:05d}/' + 'x' * 80 + '.safetensors' for i in range(6000)]
+    source['files'] = peer['files'] = manifest
+    assert len(json.dumps(source)) > 512 * 1024
+    commands = []
+
+    class Session(SshHostSession):
+        def open_process(self, target, arguments):
+            commands.append(arguments)
+            assert len(arguments) == 4  # Program and operation only; no manifest in argv.
+            return super().open_process(target, arguments)
+
+    session = Session()
+    try:
+        relay(session, 'localhost', 'localhost', source, peer, 'rank-1.safetensors', 20)
+    finally:
+        session.close()
+    assert {cmd[-1] for cmd in commands} == {'relay', 'receive'}
+    assert (host.layout(peer)[3] / 'rank-1.safetensors').read_bytes() == data['rank-1.safetensors']
+    assert not (host.layout(source)[3] / 'rank-1.safetensors').exists()
+
+
+@pytest.mark.parametrize("headers, expected_delay", [({"Retry-After": "2"}, 2), ({"RateLimit": '"resolvers";r=0;t=79'}, 79)])
+def test_hf_rate_limit_waits_then_retries(tmp_path, monkeypatch, headers, expected_delay):
+    from urllib.error import HTTPError
+
+    item = settings(tmp_path, "https://example.invalid")
+    attempts, sleeps, events = [], [], []
+    response = object()
+
+    class Opener:
+        def open(self, request, timeout):
+            attempts.append(request.full_url)
+            if len(attempts) == 1:
+                raise HTTPError(request.full_url, 429, "fixture", headers, None)
+            return response
+
+    monkeypatch.setattr(host, "build_opener", lambda *args: Opener())
+    monkeypatch.setattr(host.time, "sleep", sleeps.append)
+    monkeypatch.setattr(host, "progress", lambda stage, **kw: events.append((stage, kw)))
+    assert host.request(item, "weights.bin") is response
+    assert len(attempts) == 2 and sleeps == [expected_delay]
+    assert events[0][0] == "rate_limit" and f"in {expected_delay}s" in events[0][1]["message"]
+
+
+def test_repository_catalog_uses_pinned_revision_and_lfs_or_git_identity(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    item = settings(tmp_path, "https://example.invalid")
+    value = {"sha": item["revision"], "siblings": [
+        {"rfilename": "large.bin", "size": 12, "blobId": "b" * 40, "lfs": {"sha256": "c" * 64}},
+        {"rfilename": "small.json", "size": 2, "blobId": "d" * 40},
+        {"rfilename": "missing-size", "blobId": "e" * 40},
+    ]}
+    urls = []
+
+    class Opener:
+        def open(self, request, timeout):
+            urls.append(request.full_url)
+            return BytesIO(json.dumps(value).encode())
+
+    monkeypatch.setattr(host, "build_opener", lambda *args: Opener())
+    assert host.repository_identities(item) == {
+        "large.bin": {"etag": "c" * 64, "size": 12}, "small.json": {"etag": "d" * 40, "size": 2}}
+    assert urls == [f"https://example.invalid/api/models/org/core/revision/{item['revision']}?blobs=true"]
+    value["sha"] = "f" * 40
+    with pytest.raises(RuntimeError, match="pinned revision"):
+        host.repository_identities(item)
+
+
+@pytest.mark.parametrize("catalog_available", [True, False])
+def test_large_download_uses_one_catalog_instead_of_per_file_heads(tmp_path, hf_server, monkeypatch, catalog_available):
+    endpoint, data, events = hf_server
+    names = [f"weights/{i}.bin" for i in range(40)]
+    for i, name in enumerate(names):
+        data[name] = f"payload-{i}".encode()
+    item = {**settings(tmp_path, endpoint), "files": names}
+    calls = []
+
+    def catalog(config):
+        calls.append(config["revision"])
+        if not catalog_available:
+            raise host.HubFileNotFound("no catalog on mirror")
+        return {name: {"etag": hashlib.sha256(data[name]).hexdigest(), "size": len(data[name])} for name in names}
+
+    monkeypatch.setattr(host, "repository_identities", catalog)
+    assert host.download(item) == {"missing": []}
+    assert calls == [item["revision"]]
+    assert sum(method == "HEAD" for method, *_ in events) == (0 if catalog_available else len(names))
+    assert sum(method == "GET" for method, *_ in events) == len(names)
+    for name in names:
+        assert (host.layout(item)[3] / name).read_bytes() == data[name]
+    events.clear()
+    assert host.download(item) == {"missing": []}
+    assert not events and len(calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["dns", "timeout", "reset"])
+def test_transient_connection_failure_retries_without_leaking_url(tmp_path, monkeypatch, failure):
+    import socket
+    from urllib.error import URLError
+
+    item = settings(tmp_path, "https://example.invalid")
+    causes = {"dns": socket.gaierror(socket.EAI_AGAIN, "fixture"), "timeout": TimeoutError(),
+              "reset": ConnectionResetError(104, "fixture")}
+    attempts, sleeps, events = [], [], []
+    response = object()
+
+    class Opener:
+        def open(self, request, timeout):
+            attempts.append(request.full_url)
+            if len(attempts) < 3:
+                raise URLError(causes[failure])
+            return response
+
+    monkeypatch.setattr(host, "build_opener", lambda *args: Opener())
+    monkeypatch.setattr(host.time, "sleep", sleeps.append)
+    monkeypatch.setattr(host, "progress", lambda stage, **kw: events.append((stage, kw)))
+    assert host.request(item, "weights.bin") is response
+    assert sleeps == [2, 4] and len(attempts) == 3
+    assert all(event[0] == "network_retry" for event in events)
+    assert all(type(causes[failure]).__name__ in event[1]["message"] for event in events)
+
+
+def test_connection_retry_exhaustion_and_safe_error_detail(tmp_path, monkeypatch):
+    from urllib.error import URLError
+
+    item = settings(tmp_path, "https://example.invalid")
+    sleeps = []
+
+    class Opener:
+        def open(self, request, timeout):
+            raise URLError(ConnectionRefusedError(111, "https://private.invalid/?token=private-marker"))
+
+    monkeypatch.setattr(host, "build_opener", lambda *args: Opener())
+    monkeypatch.setattr(host.time, "sleep", sleeps.append)
+    with pytest.raises(host.NetworkFailure, match="ConnectionRefusedError.*errno 111") as exc:
+        host.request(item, "weights.bin")
+    assert "private-marker" not in str(exc.value) and sleeps == [2, 4]
+
+
+def test_certificate_error_is_diagnostic_without_retries(tmp_path, monkeypatch):
+    import ssl
+    from urllib.error import URLError
+
+    item = settings(tmp_path, "https://example.invalid")
+    error = ssl.SSLCertVerificationError(1, "fixture")
+    error.verify_code = 20
+
+    class Opener:
+        def open(self, request, timeout):
+            raise URLError(error)
+
+    monkeypatch.setattr(host, "build_opener", lambda *args: Opener())
+    monkeypatch.setattr(host.time, "sleep", lambda delay: pytest.fail("certificate errors must not retry"))
+    with pytest.raises(host.NetworkFailure, match="TLS certificate verification failed.*20"):
+        host.request(item, "weights.bin")

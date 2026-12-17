@@ -160,6 +160,7 @@ def test_signing_retries_reuse_staged_output_without_bundling_secrets(tmp_path, 
     monkeypatch.setitem(sys.modules, "ignition.preparation.protection", protection)
     monkeypatch.setitem(sys.modules, "ignition.preparation.core_snapshot", SimpleNamespace(payload_promote=promote))
     monkeypatch.setattr(publishing, "verify", lambda *a: [plan()])
+    monkeypatch.setattr(publishing, "default_model_card", lambda *a: "---\nlicense: mit\n---\n# Test card\n")
     settings = {
         "source": str(source),
         "staging_root": str(tmp_path / "publications"),

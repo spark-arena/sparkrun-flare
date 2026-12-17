@@ -363,6 +363,22 @@ sparkrun flare publish recipe.yaml --cluster lab --trust --repo owner/core \
   --signing-key /secure/publisher.pem --namespace owner --publisher-name 'Owner'
 ```
 
+Publishing prepares its CPU helper image only on the first selected host; it does
+not distribute that image to the other serving ranks. The container allows
+65,536 open files. Disposable input links and signed output share its publication
+workspace so native promotion can reuse payloads without another model-sized copy;
+sources on a different filesystem are copied into that workspace first. It reports
+each rank verification, source hashing, local signing, staged publication checks,
+upload-metadata preparation, blob upload/reuse, and the final
+repository commit. Hashing and upload-metadata preparation show byte counters;
+these describe local reads, not network transfer. Upload and other opaque SDK
+work emit a heartbeat every ten seconds without claiming an upload percentage.
+Progress stays on stderr; `--json` keeps the final result on stdout. Default model
+cards include YAML frontmatter with the signed checkpoint as `base_model`, its
+license, and the `flare` tag; verified GB10 targets also get `gb10`. Supplied model
+cards are preserved. HTTP failures report sanitized server details without tokens,
+request headers, or signed URLs.
+
 Prepare compatible recipes together to produce one local multi-deployment core:
 
 ```sh

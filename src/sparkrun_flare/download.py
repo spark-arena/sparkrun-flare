@@ -70,9 +70,8 @@ def parse_download(value, recipe):
     }
 
 
-def helper(operation, settings=None):
-    argv = ["python3", "-c", files("sparkrun_flare").joinpath("_download_host.py").read_text(), operation]
-    return [*argv, json.dumps(settings)] if settings is not None else argv
+def helper(operation):
+    return ["python3", "-c", files("sparkrun_flare").joinpath("_download_host.py").read_text(), operation]
 
 
 def call(session, host, operation, settings, timeout, *, feedback=None):
@@ -115,25 +114,37 @@ def raise_download_error(host, stderr):
     raise RuntimeError(f"{host}: {message}")
 
 
+def write_stream(stream, data):
+    view = memoryview(data)
+    while view:
+        count = stream.write(view)
+        if not count:
+            raise RuntimeError("rank relay pipe closed")
+        view = view[count:]
+
+
 def relay(session, head, peer, source, destination, name, timeout, *, feedback=None):
     """Move one missing companion without persisting a full peer copy on the head."""
     feedback = (feedback or get_feedback("flare", logger=logger)).child(host=peer)
-    producer = session.open_process(head, helper("relay", {**source, "file": name}))
+    producer = session.open_process(head, helper("relay"))
     consumer = None
     readers = []
     errors = []
     try:
-        producer.stdin.close()
-        consumer = session.open_process(peer, helper("receive", {**destination, "file": name}))
+        consumer = session.open_process(peer, helper("receive"))
         for stream in (producer.stderr, consumer.stdout, consumer.stderr):
             thread = threading.Thread(target=lambda s=stream: errors.append(s.read()), daemon=True)
             thread.start()
             readers.append(thread)
+        write_stream(producer.stdin, json.dumps({**source, "file": name}).encode())
+        producer.stdin.close()
+        # The receiver's stdin carries a finite JSON line, then the binary relay stream.
+        write_stream(consumer.stdin, json.dumps({**destination, "file": name}).encode() + b"\n")
         header = producer.stdout.readline(4097)
         if len(header) > 4096 or not header.endswith(b"\n"):
             raise RuntimeError(f"{peer}: invalid rank relay header")
         total = json.loads(header)["size"]
-        consumer.stdin.write(header)
+        write_stream(consumer.stdin, header)
         completed, reported = 0, 0.0
         feedback.progress(
             f"{peer}: receiving {name} through {head}", stage="relay", current=0, total=total, total_kind="exact", unit="bytes"

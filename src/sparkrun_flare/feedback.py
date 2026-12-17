@@ -85,7 +85,7 @@ def host_command(session, host, arguments, *, feedback, label, timeout, input_da
                     stage = event["stage"]
                     if stage == "download_plan":
                         aggregate[0] = _RankProgress(event["files"], prefix or label)
-                    if aggregate[0] is not None:
+                    if aggregate[0] is not None and stage not in {"rate_limit", "network_retry", "network_unavailable"}:
                         if event.get("file"):
                             activity.report(stage + " " + event["file"], level="debug", stage=stage)
                         aggregate[0].update(event)

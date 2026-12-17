@@ -99,10 +99,13 @@ def stage_setup(tmp_path, monkeypatch):
         "ignition.preparation.core_snapshot": SimpleNamespace(payload_promote=promote),
     }.items():
         monkeypatch.setitem(sys.modules, module, value)
-    selection = {"core_id": "fixture-core", "envelope_sha256": "fixture-envelope", "license": {"name": "MIT"},
+    selection = {"tensor_parallel": 2, "hardware": "gb10", "core_id": "fixture-core", "envelope_sha256": "fixture-envelope", "license": {"name": "MIT"},
                  "official_source": "https://huggingface.co/production/core"}
     verify = Mock(return_value=[selection, selection])
     monkeypatch.setattr(container, "verify", verify)
+    monkeypatch.setattr(container.subprocess, "run", lambda *a, **kw: SimpleNamespace(
+        returncode=0, stdout=json.dumps({"core": {"signatures_verified": True},
+                                       "preparation": {"checkpoint_repository": "checkpoint/source"}}).encode()))
     source = tmp_path / "source"
     source.mkdir()
     (source / "model.safetensors").write_bytes(b"native payload")
@@ -156,3 +159,125 @@ def test_existing_review_bundle_tampering_is_not_restaged(stage_setup):
     with pytest.raises(ValueError, match="integrity mismatch"):
         container.stage(settings)
     assert promote.call_count == 1
+
+
+def test_hash_progress_reports_real_read_bytes_without_changing_manifest(tmp_path, monkeypatch, capsys):
+    (tmp_path / 'a').write_bytes(b'abcdefgh')
+    (tmp_path / 'b').write_bytes(b'z')
+    (tmp_path / 'sparkrun-manifest.json').write_text('excluded')
+    monkeypatch.setattr(container, '_HASH_CHUNK_BYTES', 3)
+    ticks = iter(range(0, 1000, 11))
+    monkeypatch.setattr(container.time, 'monotonic', lambda: next(ticks))
+    result = container.manifest(tmp_path, message='Hashing source core')
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert result == {name: {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+                      for name, data in [('a', b'abcdefgh'), ('b', b'z')]}
+    events = [json.loads(line.removeprefix('SPARKRUN_FLARE_PROGRESS ')) for line in captured.err.splitlines()]
+    assert all(e['stage'] == 'publication_hash' and e['total'] == 9 for e in events)
+    counts = [e['bytes'] for e in events]
+    assert counts == sorted(counts) and counts[0] == 0 and counts[-1] == 9
+    assert any(0 < count < 9 for count in counts)
+
+
+def test_upload_reports_hash_metadata_network_and_commit_as_distinct_phases(tmp_path, monkeypatch, capsys):
+    (tmp_path / 'model.safetensors').write_bytes(b'verified core')
+    expected = container.manifest(tmp_path)
+    (tmp_path / 'sparkrun-manifest.json').write_text(json.dumps(expected))
+    capsys.readouterr()
+    calls = []
+
+    class Api:
+        def __init__(self, token):
+            assert token == 'private-token-marker'
+
+        def model_info(self, repo):
+            return SimpleNamespace(sha='parent-snapshot')
+
+        def preupload_lfs_files(self, repo, operations, **kwargs):
+            assert len(operations) == 2
+            calls.append('upload')
+
+        def create_commit(self, repo, **kwargs):
+            assert kwargs['parent_commit'] == 'parent-snapshot'
+            calls.append('commit')
+            return SimpleNamespace(oid='new-snapshot')
+
+    monkeypatch.setitem(sys.modules, 'huggingface_hub', SimpleNamespace(HfApi=Api, CommitOperationAdd=lambda **kw: kw))
+    monkeypatch.setitem(sys.modules, 'huggingface_hub.errors', SimpleNamespace(HfHubHTTPError=type('HubError', (Exception,), {})))
+    assert container.upload(tmp_path, {'repo': 'org/model', 'hf_token': 'private-token-marker'}) == 'new-snapshot'
+    captured = capsys.readouterr()
+    assert captured.out == '' and 'private-token-marker' not in captured.err
+    events = [json.loads(line.removeprefix('SPARKRUN_FLARE_PROGRESS ')) for line in captured.err.splitlines()]
+    stages = [e['stage'] for e in events]
+    assert stages[0] == 'publication_repository'
+    assert stages.index('publication_hash') < stages.index('publication_upload_metadata') < stages.index('publication_upload')
+    assert stages.index('publication_upload') < stages.index('publication_commit') < stages.index('publication_complete')
+    assert calls == ['upload', 'commit']
+    uploaded = next(e for e in events if e['stage'] == 'publication_upload')
+    assert 'bytes' not in uploaded and 'total' not in uploaded  # Local hash bytes are not uploaded bytes.
+    metadata = [e for e in events if e['stage'] == 'publication_upload_metadata']
+    assert metadata[-1]['bytes'] == metadata[-1]['total'] == sum(p.stat().st_size for p in tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('hardware,extra_tags', [('gb10', ['gb10']), ('other-gpu', [])])
+def test_default_card_uses_authenticated_checkpoint_and_hardware(tmp_path, monkeypatch, hardware, extra_tags):
+    import yaml
+
+    inspect = Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps({
+        'core': {'signatures_verified': True},
+        'preparation': {'checkpoint_repository': 'deepseek-ai/DeepSeek-V4.1-Flash-1214'},
+    }).encode()))
+    monkeypatch.setattr(container.subprocess, 'run', inspect)
+    card = container.default_model_card(tmp_path, tmp_path / 'publisher.json',
+                                        [{'tensor_parallel': 4, 'hardware': hardware}], {'name': 'MIT'})
+    assert card.startswith('---\n')
+    metadata = yaml.safe_load(card.split('---', 2)[1])
+    assert metadata['license'] == 'mit'
+    assert metadata['base_model'] == 'deepseek-ai/DeepSeek-V4.1-Flash-1214'
+    assert metadata['base_model_relation'] == 'quantized'
+    assert metadata['tags'] == ['flare', *extra_tags]
+    assert '--publisher-keys' in inspect.call_args.args[0]
+    assert '--tensor-parallel' in inspect.call_args.args[0]
+
+
+def test_default_card_does_not_invent_a_base_model_or_license_identifier(tmp_path, monkeypatch):
+    import yaml
+
+    inspect = SimpleNamespace(returncode=0, stdout=json.dumps({
+        'core': {'signatures_verified': True}, 'preparation': {'checkpoint_repository': '/local/private/checkpoint'},
+    }).encode())
+    monkeypatch.setattr(container.subprocess, 'run', lambda *a, **kw: inspect)
+    card = container.default_model_card(tmp_path, tmp_path / 'profile.json', [{'tensor_parallel': 1}],
+                                        {'name': 'Custom "license"', 'link': 'https://example.org/license'})
+    metadata = yaml.safe_load(card.split('---', 2)[1])
+    assert 'base_model' not in metadata and '/local/private' not in card
+    assert metadata['license'] == 'other' and metadata['license_name'] == 'Custom "license"'
+    assert metadata['license_link'] == 'https://example.org/license'
+    inspect.stdout = json.dumps({'core': {'signatures_verified': False}}).encode()
+    with pytest.raises(ValueError, match='authenticated'):
+        container.default_model_card(tmp_path, tmp_path / 'profile.json', [{'tensor_parallel': 1}], {'name': 'MIT'})
+
+
+def test_http_error_detail_is_useful_without_credentials_or_signed_urls():
+    settings = {'hf_token': 'hf_liveSecret', 'key': 'private-key-base64', 'password': 'passphrase-base64'}
+    response = SimpleNamespace(status_code=400, json=lambda: {'error': (
+        'Commit rejected: payload too large. hf_liveSecret private-key-base64 passphrase-base64\n'
+        'Bearer opaque-auth https://upload.example/payload?signature=private-query\x1b'
+    )})
+    error = RuntimeError('Untrusted SDK repr with secrets must not be printed')
+    error.response = response
+    message = container.failure_details(error, settings)
+    assert 'HTTP 400' in message and 'payload too large' in message
+    for value in (*settings.values(), 'opaque-auth', 'private-query', 'Untrusted SDK', '\n', '\x1b'):
+        assert value not in message
+    assert container.failure_details(ValueError('private SDK text'), settings) == ''
+
+
+def test_http_error_without_json_reports_only_status():
+    def non_json():
+        raise ValueError('HTML proxy body must not be printed')
+
+    error = RuntimeError('do not print')
+    error.response = SimpleNamespace(status_code=502, json=non_json)
+    assert container.failure_details(error, {}) == 'HTTP 502'

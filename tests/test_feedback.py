@@ -127,3 +127,92 @@ sys.exit(%d)
         assert final["status"] == status
     finally:
         session.close()
+
+
+@pytest.mark.parametrize('failure', [False, True])
+def test_publication_streams_progress_and_keeps_credentials_and_final_json_separate(tmp_path, monkeypatch, caplog, failure):
+    from sparkrun.plugins import FeedbackReporter
+    from sparkrun_flare.publishing import _publish_command
+
+    original = FeedbackReporter.heartbeat
+    monkeypatch.setattr(FeedbackReporter, 'heartbeat', lambda self, label, **kw: original(self, label, interval=0.02))
+    (tmp_path / 'weights.bin').write_bytes(b'verified source data')
+    script = '''
+import json,sys,time
+from pathlib import Path
+from sparkrun_flare._publish_container import manifest,progress
+settings=json.load(sys.stdin)
+manifest(Path(settings['source']), message='Hashing source core')
+progress('publication_upload', 'Uploading model blobs')
+time.sleep(0.12)
+if settings['failure']:
+    print('Flare publication failed (RuntimeError).',file=sys.stderr)
+    sys.exit(1)
+progress('publication_commit', 'Committing repository snapshot')
+print(json.dumps({'revision':'published-snapshot'}))
+'''
+    settings = {'source': str(tmp_path), 'key': 'private-signing-marker', 'hf_token': 'private-hf-marker', 'failure': failure}
+    events = []
+    session = SshHostSession()
+    try:
+        with caplog.at_level(25), operation_scope(state=OperationState(id='publish-progress', events=events.append)):
+            result = _publish_command(session, 'localhost', [sys.executable, '-c', script], settings,
+                                      get_feedback('flare', logger=logging.getLogger('sparkrun_flare.publishing')))
+    finally:
+        session.close()
+    assert result.returncode == int(failure)
+    if not failure:
+        assert json.loads(result.stdout) == {'revision': 'published-snapshot'}
+    assert 'Hashing source core' in caplog.text and 'Uploading model blobs' in caplog.text
+    assert any(e.get('stage') == 'heartbeat' and 'Uploading model blobs' in e.get('message', '') for e in events)
+    assert all(e.get('operation_id') == 'publish-progress' for e in events if e.get('type') == 'feedback')
+    assert next(e for e in reversed(events) if e.get('stage') == 'finish')['status'] == ('failed' if failure else 'succeeded')
+    for marker in ('private-signing-marker', 'private-hf-marker'):
+        assert marker not in caplog.text and marker not in str(events) and marker.encode() not in result.stderr
+    assert b'SPARKRUN_FLARE_PROGRESS' not in result.stderr
+
+
+def test_publication_nonstreaming_session_still_reports_liveness(monkeypatch, caplog):
+    import time
+    from sparkrun.plugins import FeedbackReporter, HostCommandResult
+    from sparkrun_flare.publishing import _publish_command
+
+    original = FeedbackReporter.heartbeat
+    monkeypatch.setattr(FeedbackReporter, 'heartbeat', lambda self, label, **kw: original(self, label, interval=0.02))
+
+    class Session:
+        def execute(self, host, command, *, input_data, timeout):
+            assert json.loads(input_data) == {'key': 'private-marker'}
+            assert timeout == 86400 and command == ['publish-helper']
+            time.sleep(0.12)
+            return HostCommandResult(host, 0, b'{"revision":"published"}', b'')
+
+    events = []
+    with caplog.at_level(25), operation_scope(state=OperationState(events=events.append)):
+        result = _publish_command(Session(), 'head', ['publish-helper'], {'key': 'private-marker'}, get_feedback('flare'))
+    assert json.loads(result.stdout) == {'revision': 'published'}
+    assert any(e.get('stage') == 'heartbeat' for e in events)
+    assert next(e for e in reversed(events) if e.get('stage') == 'publication_finish')['status'] == 'succeeded'
+    assert 'private-marker' not in caplog.text and 'private-marker' not in str(events)
+
+
+@pytest.mark.parametrize("stage", ["rate_limit", "network_retry", "network_unavailable"])
+def test_download_network_explanations_are_visible_during_aggregate_progress(caplog, stage):
+    script = """
+import json,sys
+for event in [
+    {'stage':'download_plan', 'files':{'weights.bin':{'current':0,'total':100}}},
+    {'stage':sys.argv[1], 'message':'HF retry explanation'},
+]:
+    print('SPARKRUN_FLARE_PROGRESS ' + json.dumps(event), file=sys.stderr, flush=True)
+"""
+    events = []
+    session = SshHostSession()
+    try:
+        with caplog.at_level(25), operation_scope(state=OperationState(events=events.append)):
+            host_command(session, "localhost", [sys.executable, "-c", script, stage], feedback=get_feedback("flare"),
+                         label="download", timeout=10)
+        assert "HF retry explanation" in caplog.text
+        assert any(event.get("stage") == stage for event in events)
+    finally:
+        session.close()

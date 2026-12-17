@@ -101,29 +101,37 @@ def test_managed_benchmark_routing_cannot_be_overridden(self_recipe, args):
         benchmark.arguments(self_recipe(model="checkpoint/source"), args, key="a" * 32)
 
 
-def test_publish_sends_secrets_only_on_stdin_and_cleans_owned_container(self_recipe, monkeypatch):
+@pytest.mark.parametrize("recorded", [False, True])
+def test_publish_sends_secrets_only_on_stdin_and_cleans_owned_container(self_recipe, monkeypatch, recorded):
     import base64
     import json
 
     recipe = self_recipe(model="checkpoint/source")
     options = RunOptions(recipe=recipe, trust=True)
-    ctx = ExecutionContext(options=options, plan=Plan(recipe, ("head",)), sctx=None)
+    ctx = ExecutionContext(options=options, plan=Plan(recipe, ("head", "peer1", "peer2", "peer3")), sctx=None)
     monkeypatch.setattr(publishing.operations, "context", lambda *a, **kw: ctx)
     trust = Mock()
     monkeypatch.setattr(publishing, "require_preparation_trust", trust)
     monkeypatch.setattr(
         publishing, "inventory", lambda *a: {"head": {"root": "/private-cache", "uid": 1000, "gid": 1000, "platform": "linux/arm64"}}
     )
-    monkeypatch.setattr(publishing.artifacts, "lookup", lambda *a: None)
+    state = {"preparation_image": "prepare:immutable", "key": "f" * 32, "artifact": {"world": 4}} if recorded else None
+    monkeypatch.setattr(publishing.artifacts, "lookup", lambda *a: state)
     monkeypatch.setattr(publishing.artifacts, "call", Mock())
     monkeypatch.setattr(publishing, "scope_operation", lambda *a, **kw: (SimpleNamespace(config=None), {}))
     monkeypatch.setattr("sparkrun_flare._compat.scope_operation", lambda *a, **kw: (SimpleNamespace(config=None), {}))
-    monkeypatch.setattr("sparkrun_flare.builder.FlareBuilder.prepare", lambda *a, **kw: "prepare:immutable")
-    monkeypatch.setattr(publishing, "stage_auxiliary_image", lambda *a: None)
+    build = Mock(return_value="prepare:immutable")
+    monkeypatch.setattr("sparkrun_flare._compat.build_flare_image", build)
+    stage = Mock()
+    monkeypatch.setattr(publishing, "stage_auxiliary_image", stage)
     monkeypatch.setattr(publishing, "resolve_hf_token", lambda: "private-hf-token")
-    session = Mock()
+    session = Mock(spec=("execute", "close"))
+    token = "a" * 32
+    monkeypatch.setattr(publishing.uuid, "uuid4", lambda: SimpleNamespace(hex=token))
     session.execute.side_effect = [
+        SimpleNamespace(returncode=0, stdout=json.dumps({"source": "/private-cache/publications/.inputs/" + token}).encode()),
         SimpleNamespace(returncode=0, stdout=json.dumps({"path": "/publications/a", "revision": "b" * 40}).encode()),
+        SimpleNamespace(returncode=0, stderr=b""),
         SimpleNamespace(returncode=0),
     ]
     monkeypatch.setattr(publishing, "open_cluster_host_session", lambda *a, **kw: session)
@@ -138,10 +146,27 @@ def test_publish_sends_secrets_only_on_stdin_and_cleans_owned_container(self_rec
         sctx=None,
     )
     trust.assert_called_once_with(ctx)
-    call = session.execute.call_args_list[0]
+    source_call = session.execute.call_args_list[0]
+    staged = json.loads(source_call.kwargs["input_data"])
+    assert set(staged) == {"root", "source", "token"} and staged["source"] == "/existing/bundle"
+    call = session.execute.call_args_list[1]
     command, settings = call.args[1], json.loads(call.kwargs["input_data"])
     assert b"private-signing-key" == base64.b64decode(settings["key"])
     assert "private-hf-token" not in str(command) and "private-signing-key" not in str(command)
     name = command[command.index("--name") + 1]
-    assert session.execute.call_args_list[1].args[1] == ["docker", "rm", "-f", name]
+    assert session.execute.call_args_list[2].args[1] == ["docker", "rm", "-f", name]
+    assert session.execute.call_args_list[3].args[1][-1] == "cleanup"
+    assert settings["source"] == "/publications/.inputs/" + token
+    assert settings["profile"] == settings["source"] + "/publisher.json"
+    assert not any("dst=/source," in arg for arg in command)
     assert result["path"] == "/private-cache/publications/a"
+    assert ctx.plan.host_list == ("head", "peer1", "peer2", "peer3")
+    assert stage.call_args.args[0].plan.host_list == ("head",)
+    assert stage.call_args.args[1] == "prepare:immutable"
+    assert settings["world"] == 4  # Image scope must not truncate core verification or publication.
+    assert command[command.index("--ulimit") + 1] == "nofile=65536:65536"
+    if recorded:
+        build.assert_not_called()
+    else:
+        assert build.call_args.args[0].plan.host_list == ("head",)
+        assert build.call_args.args[1]["kind"] == "prepare"
