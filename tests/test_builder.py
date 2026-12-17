@@ -10,7 +10,7 @@ import sys
 import pytest
 
 from sparkrun_flare import _build_host
-from sparkrun_flare.builder import FlareBuilder, build_identity, image_reference, parse_build
+from sparkrun_flare.builder import FlareBuilder, build_identity, image_reference, native_assets, parse_build
 from test_prepare_host import git, commit
 from test_recipe import self_recipe as recipe_factory
 
@@ -33,6 +33,9 @@ def build_fixture(tmp_path, monkeypatch):
     source.mkdir()
     git(source, "init", "--initial-branch=main")
     (source / "Dockerfile").write_text("FROM scratch\n")
+    (source / "flare-cli/src").mkdir(parents=True)
+    (source / "flare-cli/src/main.rs").write_text("fn main() {}\n")
+    (source / "flare-cli/Cargo.toml").write_text('[package]\nname = "fixture"\nversion = "0.0.0"\n')
     revision = commit(source, "pinned")
     commit(source, "newer moving head")
     recipes = tmp_path / "recipes with 'quotes' $literal"
@@ -81,6 +84,8 @@ elif args[0] == 'build':
     labels = dict(args[i+1].split('=', 1) for i, arg in enumerate(args) if arg == '--label')
     head = json.loads(labels['io.sparkrun.flare.build'])['git_revision'] if overlay else subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     state.setdefault('attempts', []).append('overlay' if overlay else 'full')
+    state.setdefault('native_contexts', []).append({{'source': Path('flare-cli/Cargo.toml').is_file(),
+                                                   'helper': Path('flare-cli/src/sparkrun_core.rs').is_file()}})
     if overlay and os.environ.get('FAKE_DOCKER_OVERLAY_FAIL'):
         save()
         sys.exit('injected recipe-only build failure')
@@ -116,7 +121,7 @@ else: sys.exit('unsupported ' + repr(args))
             "recipes_git_revision": recipes_revision,
         }
     )
-    settings.update(identity=build_identity(settings), image=image_reference(settings), offline=False)
+    settings.update(identity=build_identity(settings), image=image_reference(settings), native_assets=native_assets(settings), offline=False)
     return settings, state, source
 
 
@@ -503,6 +508,10 @@ def test_recipe_only_derivation_reuses_engine_and_retries_full_build_on_failure(
     state = json.loads(path.read_text())
     assert result["image"] == settings["image"]
     assert state["attempts"] == (["full", "overlay", "full"] if overlay_failure else ["full", "overlay"])
+    expected_contexts = [{"source": True, "helper": True}, {"source": False, "helper": False}]
+    if overlay_failure:
+        expected_contexts.append({"source": True, "helper": True})
+    assert state["native_contexts"] == expected_contexts
     assert state["recipes"][-1] == revision
     assert set(state["images"]) == {base_tag, settings["image"]}
     assert "uv sync" in state["dockerfiles"][-1]

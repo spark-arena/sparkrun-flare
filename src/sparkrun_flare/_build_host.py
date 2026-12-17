@@ -197,7 +197,8 @@ def prepare_context(checkout, settings):
     """Stage the same immutable source and bundled assets for local builds and CI."""
     checkout = Path(checkout).resolve()
     checkout.mkdir(parents=True, exist_ok=True)
-    if not settings.get("base_image") or settings.get("kind", "serve") == "serve":
+    checkout_engine = not settings.get("base_image") or settings.get("kind", "serve") == "serve"
+    if checkout_engine:
         progress(
             "source_fetch",
             ("Fetching pinned sources for the CPU helper only at " if settings.get("base_image") else "Fetching Flare source at ")
@@ -228,16 +229,19 @@ def prepare_context(checkout, settings):
             (directory / name).write_text(value)
         (directory / "build.json").write_text(json.dumps(settings["identity"], sort_keys=True) + "\n")
     if settings.get("native_assets"):
-        progress("source_helper", "Adding the CPU signed-metadata helper")
         assets = settings["native_assets"]
         if set(assets) != {"core.rs"}:
             raise RuntimeError("invalid native Flare build assets")
         for name, contents in assets.items():
             if hashlib.sha256(contents.encode()).hexdigest() != settings["identity"]["native_assets"][name]:
                 raise RuntimeError("native Flare asset differs from the build identity")
-        (Path(checkout) / "flare-cli/src/sparkrun_core.rs").write_text(assets["core.rs"])
-        with (Path(checkout) / "flare-cli/Cargo.toml").open("a") as manifest:
-            manifest.write('\n[[bin]]\nname = "sparkrun-flare-core"\npath = "src/sparkrun_core.rs"\n')
+        # Preparation overlays retain the matching native helper from their
+        # base image and contain only recipes/notices, without a Flare checkout.
+        if checkout_engine:
+            progress("source_helper", "Adding the CPU signed-metadata helper")
+            (checkout / "flare-cli/src/sparkrun_core.rs").write_text(assets["core.rs"])
+            with (checkout / "flare-cli/Cargo.toml").open("a") as manifest:
+                manifest.write('\n[[bin]]\nname = "sparkrun-flare-core"\npath = "src/sparkrun_core.rs"\n')
     # Keep source assets required at compile time available to both builds.
     (Path(checkout) / ".dockerignore").write_text(".git\n.venv\n**/target\n**/__pycache__\n")
     if settings.get("dockerfile"):

@@ -43,6 +43,7 @@ def test_resident_engine_is_augmented_once_then_reused_offline(build_fixture, le
     assert "serving engine (helper/notices only)" in result["message"]
     state = json.loads(path.read_text())
     assert state["attempts"] == ["overlay"]
+    assert state["native_contexts"] == [{"source": True, "helper": True}]
     assert "--bin sparkrun-flare-core" in state["dockerfiles"][0]
     assert "--bin flare " not in state["dockerfiles"][0]
     assert "COPY --from=helper /out/flare " not in state["dockerfiles"][0]
