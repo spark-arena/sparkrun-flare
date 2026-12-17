@@ -955,6 +955,12 @@ and trust paths refer to the serving host, including when the controller is a
 different machine. The usual Sparkrun workload status, logs, readiness, and stop
 operations apply. Readiness uses `/health` and a streaming Chat Completions probe.
 
+The shared launcher performs its usual best-effort host page-cache clear after
+core download/preparation and verification, before serving starts. No separate
+cache-clear command is needed per launch. If passwordless cache clearing is not
+configured, the launcher warns and continues; `sparkrun setup clear-cache --save-sudo`
+can enable it. Dry runs do not clear caches.
+
 The runtime clears the upstream executable ENTRYPOINT so Sparkrun can manage
 the container, allows locked memory, and executes `flare run` with explicit
 arguments. The plugin's `flare-docker` executor inherits Docker launch behavior and its

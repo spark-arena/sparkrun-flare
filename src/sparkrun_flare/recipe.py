@@ -205,7 +205,6 @@ class FlareExecutionStrategy:
                 distribute_images=False,
                 run_builder=False,
                 sync_tuning=False,
-                clear_page_cache=False,
             ),
             state=receipts["flare.package"],
             receipts=receipts,

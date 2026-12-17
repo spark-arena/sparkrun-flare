@@ -146,3 +146,36 @@ def test_cli_refuses_incompatible_executor(cli_env, tmp_path):
     result = cli(cli_env, "run", str(path), "--hosts", "spark.invalid", "--dry-run")
     assert result.returncode != 0
     assert "flare-docker" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("example,hosts", [
+    ("prepared.yaml", "head.invalid"),
+    ("multi-node.yaml", "head.invalid,peer.invalid"),
+    ("self-contained.yaml", "head.invalid"),
+    ("self-contained-multi-node.yaml", "head.invalid,peer.invalid"),
+])
+def test_cli_clears_page_cache_through_shared_launcher_before_flare_activation(cli_env, example, hosts):
+    code = """
+import runpy,sys
+from sparkrun.orchestration import primitives
+from sparkrun_flare import FlareRuntime
+calls=[]
+def clear(hosts, ssh_kwargs=None, dry_run=False):
+    assert dry_run is True  # This test must never change host caches.
+    calls.append(list(hosts))
+primitives.try_clear_page_cache=clear
+serve=FlareRuntime.run
+def checked_serve(self, *args, **kwargs):
+    assert calls==[list(kwargs['hosts'])], calls
+    print('shared page cache clear precedes Flare serving', file=sys.stderr)
+    return serve(self, *args, **kwargs)
+FlareRuntime.run=checked_serve
+sys.argv=['sparkrun', *sys.argv[1:]]
+runpy.run_module('sparkrun',run_name='__main__')
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, "run", str(ROOT / "examples" / example), "--hosts", hosts, "--dry-run", "--trust"],
+        env=cli_env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "shared page cache clear precedes Flare serving" in result.stderr
