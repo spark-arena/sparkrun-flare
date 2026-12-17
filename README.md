@@ -297,6 +297,20 @@ Image builds use host networking, including on hosts without a Docker bridge.
 the host session into a private temporary environment file and removed after
 preparation. It is never put into a recipe, image layer, or serving container.
 
+Source checkpoint downloads use the preparation head's normal HF cache,
+respecting `--cache-dir`, the cluster's `cache_dir`, and the resolved host HF
+location. Cached weights are used directly; preparation does not seed a second
+persistent copy or hardlink tree. A complete checkpoint already in the older
+`~/.cache/sparkrun/flare/hub` cache remains reusable in place. Older private-cache
+data is not automatically moved or deleted.
+
+`checkpoint_config` overrides create a temporary configuration view with symlinks
+to the source weights. The view is removed after capture or benchmark execution,
+including handled failures and interruptions. A view left by an abrupt process
+termination retains only small metadata and symlinks, not the source weight bytes.
+Generated core packages have their own lifetime and remain available for serving.
+Keep the source HF checkpoint intact while preparation is using it.
+
 Capture options belong in `flare.prepare`; serving defaults do not add graphs to
 an already captured core. In addition to concurrency, prefill chunk size, image
 concurrency and compilation settings, preparation supports `mtp_draft_tokens`,

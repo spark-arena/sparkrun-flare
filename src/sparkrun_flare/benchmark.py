@@ -133,6 +133,7 @@ def run(options, bench_args, *, sctx, timeout):
         checkpoint = ROOT + "/checkpoints/" + key if prepare.get("checkpoint_config") else None
         if str(recipe.model).startswith("/"):
             raise ValueError("managed ignition-bench currently requires an HF checkpoint recipe")
+        session.configure_checkpoint_cache(operation, host)
         command = session.docker(
             host,
             [
@@ -141,7 +142,7 @@ def run(options, bench_args, *, sctx, timeout):
                 files("sparkrun_flare").joinpath("_checkpoint.py").read_text(),
                 ROOT + "/private/" + key + "/config.toml",
                 source,
-                json.dumps({"target": checkpoint, "config": prepare.get("checkpoint_config", {})}),
+                json.dumps(session.checkpoint_options(host, checkpoint, prepare.get("checkpoint_config", {}))),
             ],
         )
         if offline:
@@ -149,6 +150,7 @@ def run(options, bench_args, *, sctx, timeout):
         result = host_command(base, host, command, feedback=feedback, label=host + ": ensure benchmark checkpoint", timeout=timeout)
         if result.returncode:
             raise RuntimeError("benchmark checkpoint unavailable: " + result.stderr.decode(errors="replace"))
+        session.checkpoint_result(host, result)
         command = session.docker(host, argv, gpu=True)
         command[2:2] = ["--workdir", ROOT + "/home"]
         if offline:

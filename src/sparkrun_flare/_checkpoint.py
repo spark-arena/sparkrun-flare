@@ -1,8 +1,6 @@
 """Resolve and download the source checkpoint inside the preparation image."""
 
-import errno
 import json
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -18,7 +16,7 @@ def merge_config(original, overrides):
 
 
 def derive_checkpoint(snapshot, target, overrides, source):
-    """Hardlink immutable weights, but write a new config outside the Hub cache."""
+    """Reference cached weights without retaining their bytes after cache deletion."""
     snapshot, target = Path(snapshot), Path(target)
     config = merge_config(json.loads((snapshot / "config.json").read_text()), overrides)
     receipt = {"source": source, "overrides": overrides, "config": config}
@@ -37,12 +35,7 @@ def derive_checkpoint(snapshot, target, overrides, source):
         original = Path(original).resolve(strict=True)
         if not original.is_file():
             raise RuntimeError("checkpoint contains a non-regular file")
-        try:
-            os.link(original, destination)
-        except OSError as error:
-            if error.errno != errno.EXDEV:
-                raise
-            shutil.copyfile(original, destination)
+        Path(destination).symlink_to(original)
 
     with tempfile.TemporaryDirectory(prefix=".checkpoint-", dir=target.parent) as temporary:
         stage = Path(temporary) / "snapshot"
@@ -60,6 +53,10 @@ def derive_checkpoint(snapshot, target, overrides, source):
     return target
 
 
+def progress(stage, message):
+    print("SPARKRUN_FLARE_PROGRESS " + json.dumps({"stage": stage, "message": message}), file=sys.stderr, flush=True)
+
+
 def ensure_checkpoint(config, source, options=None):
     from ignition.cli.config import Configuration
     from ignition.cli.preparation import fetch
@@ -67,14 +64,30 @@ def ensure_checkpoint(config, source, options=None):
 
     configuration = Configuration.load(config)
     cache = configuration.directory("hub_cache")
-    model = resolve(source, cache)
+    options = options or {}
+    legacy = Path(options["legacy_cache"]) if options.get("legacy_cache") else None
+    # Third-party checkpoints need cached config metadata during resolution.
+    # Prefer existing metadata over a network request, even during migration.
+    repository, _, revision = source.partition("@")
+    relative = Path("models--" + repository.replace("/", "--")) / "snapshots" / revision / "config.json"
+    metadata_cache = legacy if legacy and not (cache / relative).is_file() and (legacy / relative.parent).is_dir() else cache
+    progress("checkpoint_resolve", "Resolving the pinned source checkpoint")
+    model = resolve(source, metadata_cache)
+    if not model.cached(cache) and legacy and model.cached(legacy):
+        cache = legacy
+    print("Checkpoint cache: " + ("legacy" if cache == legacy else "normal"), flush=True)
     if not model.cached(cache):
+        progress("checkpoint_download", "Downloading missing checkpoint files into the HF cache")
         fetch(model, cache, progress_bars=False)
+    else:
+        progress("checkpoint_cached", "Reusing cached source checkpoint")
     if not model.cached(cache):
         raise RuntimeError("downloaded checkpoint is incomplete")
+    progress("checkpoint_verify", "Verifying the source checkpoint")
     model.verify(cache)
     snapshot = model.snapshot(cache)
     if options and options.get("target"):
+        progress("checkpoint_derive", "Creating a temporary checkpoint configuration view")
         snapshot = derive_checkpoint(snapshot, options["target"], options["config"], source)
         # Resolve the directory through the selected recipe's metadata hook and
         # validate it before GPU capture or peer startup.

@@ -40,8 +40,9 @@ def test_checkpoint_config_preserves_hub_blobs_and_other_rope_settings(tmp_path)
     assert config["max_position_embeddings"] == 2097152
     assert config["rope_scaling"] == {"factor": 32, "rope_type": "yarn", "original_max_position_embeddings": 65536}
     assert json.loads((snapshot / "config.json").read_text()) == original
-    assert (target / "weights.safetensors").stat().st_ino == blob.stat().st_ino
-    assert not (target / "weights.safetensors").is_symlink()
+    assert (target / "weights.safetensors").resolve() == blob
+    assert (target / "weights.safetensors").is_symlink()
+    assert blob.stat().st_nlink == 1
     assert (target / "config.json").stat().st_ino != (snapshot / "config.json").stat().st_ino
     assert derive_checkpoint(snapshot, target, overrides, "org/model@revision") == target
     with pytest.raises(RuntimeError, match="identity changed"):
@@ -174,3 +175,60 @@ def test_checkpoint_options_and_packed_core_cli_dry_run(self_recipe, cli_env, tm
     assert "--kv-cache-limit context" in output and "Starting worker nodes" in output
     if not local:
         assert "--rank 3" in output and "2097152" in output and "FLARE_KV_PAGES" in output and "Flare managed preparation" in output
+
+
+def test_derived_view_does_not_keep_deleted_hf_weights_allocated(tmp_path):
+    snapshot = tmp_path / "hf" / "snapshot"
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text("{}")
+    weight = snapshot / "weights.safetensors"
+    weight.write_bytes(b"cached checkpoint")
+    target = tmp_path / "managed" / "checkpoints" / "key"
+    derive_checkpoint(snapshot, target, {"max_position_embeddings": 2048}, "org/model@revision")
+    assert weight.stat().st_nlink == 1
+    weight.unlink()
+    assert (target / "weights.safetensors").is_symlink()
+    assert not (target / "weights.safetensors").exists()
+
+
+@pytest.mark.parametrize("cleanup", [True, False])
+def test_owned_checkpoint_view_cleanup_preserves_the_hf_cache(tmp_path, cleanup):
+    from sparkrun_flare._managed_host import scrub
+
+    snapshot = tmp_path / "hf" / "snapshot"
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text("{}")
+    weight = snapshot / "weights.safetensors"
+    weight.write_bytes(b"cached checkpoint")
+    managed = tmp_path / "managed"
+    target = managed / "checkpoints" / "key"
+    derive_checkpoint(snapshot, target, {"max_position_embeddings": 2048}, "org/model@revision")
+    scrub({"root": str(managed), "key": "key", "cleanup_checkpoint": cleanup})
+    assert target.exists() is not cleanup
+    assert weight.read_bytes() == b"cached checkpoint"
+    assert weight.stat().st_nlink == 1
+
+
+def test_checkpoint_cleanup_preserves_unmarked_directories(tmp_path):
+    from sparkrun_flare._managed_host import scrub
+
+    view = tmp_path / "checkpoints" / "key"
+    view.mkdir(parents=True)
+    (view / "user-file").write_text("preserve")
+    scrub({"root": str(tmp_path), "key": "key"})
+    assert (view / "user-file").read_text() == "preserve"
+
+
+def test_checkpoint_cleanup_does_not_follow_a_symlinked_parent(tmp_path):
+    from sparkrun_flare._managed_host import scrub
+
+    external = tmp_path / "external"
+    external.mkdir()
+    view = external / "key"
+    view.mkdir()
+    (view / ".sparkrun-checkpoint.json").write_text(json.dumps({"source": "source", "overrides": {}, "config": {}}))
+    root = tmp_path / "managed"
+    root.mkdir()
+    (root / "checkpoints").symlink_to(external, target_is_directory=True)
+    scrub({"root": str(root), "key": "key"})
+    assert view.exists()

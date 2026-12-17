@@ -118,6 +118,19 @@ class ManagedSession:
         self.lock = threading.Lock()
         self.closed = False
         self.env = dict(env or {})
+        self.hub_caches = {}
+
+    def configure_checkpoint_cache(self, context, host):
+        from ._compat import preparation_cache_dir
+
+        self.hub_caches[host] = host_call(self.session, host, "checkpoint_cache", {"cache_dir": preparation_cache_dir(context, self.ssh)})
+
+    def checkpoint_options(self, host, target, config):
+        return {"target": target, "config": config, **({"legacy_cache": ROOT + "/legacy-hub"} if host in self.hub_caches else {})}
+
+    def checkpoint_result(self, host, result):
+        if b"Checkpoint cache: legacy\n" in result.stdout:
+            self.hub_caches[host] = self.facts[host]["root"] + "/hub"
 
     def mapped(self, host, value):
         if isinstance(value, dict):
@@ -163,6 +176,13 @@ class ManagedSession:
             "--env-file",
             row["root"] + "/private/" + self.key + "/hf.env",
         ]
+        if host in self.hub_caches:
+            command += [
+                "--mount",
+                f"type=bind,src={self.hub_caches[host]},dst={ROOT}/hub",
+                "--mount",
+                f"type=bind,src={row['root']}/hub,dst={ROOT}/legacy-hub",
+            ]
         if gpu:
             command += ["--gpus", "device=0", "--ulimit", "memlock=-1:-1", "--shm-size", "8g"]
             if self.world > 1:
@@ -204,8 +224,7 @@ class ManagedSession:
         if user and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", user):
             return False
         target = (user + "@" if user else "") + destination
-        ssh = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-               "-o", "ForwardAgent=no", "-o", "ConnectTimeout=10"]
+        ssh = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=10"]
         try:
             if self.session.execute(source, ["rsync", "--version"], timeout=15).returncode:
                 return False
@@ -214,16 +233,32 @@ class ManagedSession:
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
             return False
         path = self.mapped(source, directory).rstrip("/") + "/"
-        arguments = ["rsync", "--archive", "--no-owner", "--no-group", "--partial", "--protect-args",
-                     "--timeout=600", "--rsh", shlex.join(ssh), "--", path, target + ":" + path]
+        arguments = [
+            "rsync",
+            "--archive",
+            "--no-owner",
+            "--no-group",
+            "--partial",
+            "--protect-args",
+            "--timeout=600",
+            "--rsh",
+            shlex.join(ssh),
+            "--",
+            path,
+            target + ":" + path,
+        ]
         result = host_command(
-            self.session, source, arguments,
+            self.session,
+            source,
+            arguments,
             feedback=get_feedback("flare", logger=logger),
-            label=f"Prepared package: {source} → {destination} over existing peer SSH", timeout=timeout,
+            label=f"Prepared package: {source} → {destination} over existing peer SSH",
+            timeout=timeout,
         )
         if result.returncode:
-            raise RuntimeError(f"{source} → {destination}: prepared package transfer failed: "
-                               + result.stderr.decode(errors="replace")[-8192:])
+            raise RuntimeError(
+                f"{source} → {destination}: prepared package transfer failed: " + result.stderr.decode(errors="replace")[-8192:]
+            )
         return True
 
     def command(self, host, argv):
@@ -240,8 +275,12 @@ class ManagedSession:
         return self.mapped(host, argv)
 
     def execute(self, host, argv, **kwargs):
-        if (argv[:2] == ["python3", "-c"] and len(argv) == 4 and kwargs.get("input_data") is not None
-                and argv[2] == files("sparkrun_flare").joinpath("_prepare_host.py").read_text()):
+        if (
+            argv[:2] == ["python3", "-c"]
+            and len(argv) == 4
+            and kwargs.get("input_data") is not None
+            and argv[2] == files("sparkrun_flare").joinpath("_prepare_host.py").read_text()
+        ):
             settings = json.loads(kwargs["input_data"])
             kwargs["input_data"] = json.dumps(self.mapped(host, settings)).encode()
         return self.session.execute(host, self.command(host, argv), **kwargs)
@@ -258,21 +297,29 @@ class ManagedSession:
         # Killing an attached docker client does not stop its daemon container.
         # Remove only the unique containers owned by this preparation session.
         cleanup = None
+        busy_hosts = set()
         try:
             cleanup = open_cluster_host_session(self.cluster, ssh_kwargs=self.ssh)
             for host, name in containers:
                 try:
                     result = cleanup.execute(host, ["docker", "rm", "-f", name], timeout=20)
                 except Exception as error:
+                    busy_hosts.add(host)
                     logger.warning("Could not clean preparation container %s on %s: %s", name, host, error)
                     continue
                 if result.returncode and b"No such container" not in result.stderr:
+                    busy_hosts.add(host)
                     logger.warning(
                         "Could not remove preparation container %s on %s: %s", name, host, result.stderr.decode(errors="replace")
                     )
             for host in self.seeded_hosts:
                 try:
-                    host_call(cleanup, host, "scrub", {"root": self.facts[host]["root"], "key": self.key})
+                    host_call(
+                        cleanup,
+                        host,
+                        "scrub",
+                        {"root": self.facts[host]["root"], "key": self.key, "cleanup_checkpoint": host not in busy_hosts},
+                    )
                 except Exception as error:
                     logger.warning("Could not clear preparation credentials on %s: %s", host, error)
         finally:
@@ -299,7 +346,9 @@ def prepare_managed(context, facts, image, *, source_settings=None):
     prep_image = build_flare_image(context, build)
     stage_auxiliary_image(context, prep_image)
     layout = (context.options.strategy_options or {}).get("flare_capture_layout")
-    key = artifact_key(recipe, facts, image, preparation_image=prep_image, hosts=hosts, overrides=context.options.overrides, capture_layout=layout)
+    key = artifact_key(
+        recipe, facts, image, preparation_image=prep_image, hosts=hosts, overrides=context.options.overrides, capture_layout=layout
+    )
     state = {"managed": True, "facts": facts, "key": key, "image": image, "preparation_image": prep_image}
     if (context.options.strategy_options or {}).get("flare_rebuild"):
         key = uuid.uuid4().hex
@@ -402,11 +451,17 @@ def prepare_managed(context, facts, image, *, source_settings=None):
         def fetch_checkpoint():
             if layout:
                 result = base.execute(
-                    hosts[0], session.docker(hosts[0], ["python", "-c",
-                        files("sparkrun_flare").joinpath("_combined_container.py").read_text(), "check"]), timeout=60,
+                    hosts[0],
+                    session.docker(
+                        hosts[0], ["python", "-c", files("sparkrun_flare").joinpath("_combined_container.py").read_text(), "check"]
+                    ),
+                    timeout=60,
                 )
                 if result.returncode:
-                    raise RuntimeError("preparation image does not support combined capture: " + result.stderr.decode(errors="replace")[-8192:])
+                    raise RuntimeError(
+                        "preparation image does not support combined capture: " + result.stderr.decode(errors="replace")[-8192:]
+                    )
+            session.configure_checkpoint_cache(context, hosts[0])
             logger.info("Ensuring the pinned HF checkpoint is cached on preparation head %s", hosts[0])
             command = session.docker(
                 hosts[0],
@@ -416,12 +471,20 @@ def prepare_managed(context, facts, image, *, source_settings=None):
                     files("sparkrun_flare").joinpath("_checkpoint.py").read_text(),
                     config,
                     source,
-                    json.dumps({"target": checkpoint, "config": options.get("checkpoint_config", {})}),
+                    json.dumps(session.checkpoint_options(hosts[0], checkpoint, options.get("checkpoint_config", {}))),
                 ],
             )
-            result = base.execute(hosts[0], command, timeout=options["timeout"])
+            result = host_command(
+                base,
+                hosts[0],
+                command,
+                feedback=get_feedback("flare", sctx=context.sctx, logger=logger),
+                label=hosts[0] + ": ensure preparation checkpoint",
+                timeout=options["timeout"],
+            )
             if result.returncode:
                 raise RuntimeError("checkpoint download failed: " + result.stderr.decode(errors="replace"))
+            session.checkpoint_result(hosts[0], result)
             logger.info(result.stdout.decode(errors="replace").strip())
 
         execute_preparation(

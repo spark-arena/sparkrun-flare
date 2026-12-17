@@ -49,7 +49,11 @@ def bench_setup(self_recipe, monkeypatch):
         def __init__(self, *a, **kw):
             self.seeded_hosts = set()
             self.acquire, self.close = Mock(), Mock()
+            self.configure_checkpoint_cache, self.checkpoint_result = Mock(), Mock()
             sessions.append(self)
+
+        def checkpoint_options(self, host, target, config):
+            return {"target": target, "config": config}
 
         def docker(self, host, argv, *, gpu=False):
             return ["docker", "run", *(["--gpu-enabled"] if gpu else []), *argv]
@@ -65,6 +69,8 @@ def test_bench_prepares_checkpoint_then_runs_only_on_head(bench_setup):
     result = benchmark.run(options, ["--contexts", "128", "--max-concurrency", "2", "--future-flag=1"], sctx=None, timeout=99)
     assert result["host"] == "head" and result["stdout"] == "bench result"
     assert stream.call_count == 2
+    sessions[0].configure_checkpoint_cache.assert_called_once()
+    sessions[0].checkpoint_result.assert_called_once()
     checkpoint = stream.call_args_list[0].args[2]
     bench = stream.call_args_list[1].args[2]
     assert "--gpu-enabled" not in checkpoint and "--gpu-enabled" in bench

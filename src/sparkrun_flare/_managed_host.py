@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import socket
 import subprocess
 import sys
@@ -54,7 +55,10 @@ def probe(settings):
 def idle(settings):
     jobs = subprocess.run(
         ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits"],
-        capture_output=True, text=True, check=True, timeout=20,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=20,
     )
     if jobs.stdout.strip():
         raise RuntimeError("GPU compute processes are active; stop them before explicit preparation")
@@ -118,9 +122,34 @@ def port(settings):
         return server.getsockname()[1]
 
 
+def checkpoint_cache(settings):
+    hub = Path(settings["cache_dir"]).expanduser().resolve() / "hub"
+    hub.mkdir(parents=True, exist_ok=True)
+    return str(hub)
+
+
 def scrub(settings):
     path = Path(settings["root"]) / "private" / settings["key"] / "hf.env"
     path.unlink(missing_ok=True)
+    # The host cache lease excludes another managed capture using this view.
+    # Remove only our marked view, never follow links into the source HF cache.
+    key = settings["key"]
+    if Path(key).name != key or key in {".", ".."}:
+        raise ValueError("invalid checkpoint view key")
+    view = Path(settings["root"]) / "checkpoints" / key
+    if view.parent.is_symlink():
+        return
+    receipt = view / ".sparkrun-checkpoint.json"
+    if (
+        settings.get("cleanup_checkpoint", True)
+        and view.is_dir()
+        and not view.is_symlink()
+        and receipt.is_file()
+        and not receipt.is_symlink()
+    ):
+        metadata = json.loads(receipt.read_text())
+        if isinstance(metadata, dict) and {"source", "overrides", "config"} <= metadata.keys():
+            shutil.rmtree(view)
 
 
 def lease(settings):
@@ -139,7 +168,15 @@ if __name__ == "__main__":
         if sys.argv[1] == "lease":
             lease(json.loads(sys.argv[2]))
             sys.exit(0)
-        operation = {"probe": probe, "idle": idle, "seed": seed, "trust": trust, "port": port, "scrub": scrub}[sys.argv[1]]
+        operation = {
+            "probe": probe,
+            "idle": idle,
+            "seed": seed,
+            "trust": trust,
+            "port": port,
+            "scrub": scrub,
+            "checkpoint_cache": checkpoint_cache,
+        }[sys.argv[1]]
         result = operation(json.load(sys.stdin))
         print(json.dumps(result))
     except Exception as error:

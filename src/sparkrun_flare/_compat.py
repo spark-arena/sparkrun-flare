@@ -376,6 +376,15 @@ def preparation_seccomp():
     return io_uring_profile()
 
 
+def preparation_cache_dir(context, ssh):
+    """Resolve HF_HOME on the preparation head using the normal cache policy."""
+    from sparkrun.core.launcher import resolve_effective_cache_dir
+
+    scoped, _ = scope_operation(context.plan.cluster, sctx=context.sctx, prepare=False)
+    explicit = context.options.cache_dir or getattr(context.plan.cluster, "cache_dir", None)
+    return resolve_effective_cache_dir(explicit, [context.plan.host_list[0]], ssh, scoped.config, dry_run=context.options.dry_run)
+
+
 def published_cache_dirs(context, ssh):
     from sparkrun.core.launcher import resolve_effective_cache_dir
 

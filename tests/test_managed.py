@@ -82,6 +82,7 @@ sys.exit(subprocess.call(argv))
     import sparkrun.plugins
 
     monkeypatch.setattr(_compat, "scope_operation", lambda *a, **k: (SimpleNamespace(config=SimpleNamespace()), {}))
+    monkeypatch.setattr(_compat, "preparation_cache_dir", lambda *a: str(tmp_path / "hf"))
     monkeypatch.setattr(_compat, "preparation_address", lambda *a, **k: "127.0.0.1")
     # Real head port selection, while plan validation needs an advertised non-loopback address.
     original_host_call = managed.host_call
@@ -418,9 +419,9 @@ def direct_copy_session(*, ssh=None, different_roots=False):
     from unittest.mock import Mock
 
     base = Mock()
-    base.execute.return_value = HostCommandResult('head', 0)
-    facts = {'head': {'root': '/cache/flare'}, 'peer': {'root': '/other/flare' if different_roots else '/cache/flare'}}
-    session = managed.ManagedSession(base, None, ssh or {}, facts, 'prep:test', 'key', 2)
+    base.execute.return_value = HostCommandResult("head", 0)
+    facts = {"head": {"root": "/cache/flare"}, "peer": {"root": "/other/flare" if different_roots else "/cache/flare"}}
+    session = managed.ManagedSession(base, None, ssh or {}, facts, "prep:test", "key", 2)
     return session, base
 
 
@@ -428,31 +429,33 @@ def test_managed_direct_package_copy_uses_owned_session_and_existing_ssh(monkeyp
     from unittest.mock import Mock
 
     session, base = direct_copy_session()
-    transfer = Mock(return_value=HostCommandResult('head', 0))
-    monkeypatch.setattr(managed, 'host_command', transfer)
-    monkeypatch.setattr(managed, 'get_feedback', lambda *args, **kwargs: object())
-    assert session.copy_prepared_package('head', 'peer', '/sparkrun-flare/stage/package', timeout=60)
+    transfer = Mock(return_value=HostCommandResult("head", 0))
+    monkeypatch.setattr(managed, "host_command", transfer)
+    monkeypatch.setattr(managed, "get_feedback", lambda *args, **kwargs: object())
+    assert session.copy_prepared_package("head", "peer", "/sparkrun-flare/stage/package", timeout=60)
     call = transfer.call_args
-    assert call.args[:2] == (base, 'head')
+    assert call.args[:2] == (base, "head")
     command = call.args[2]
-    assert command[0] == 'rsync' and '--protect-args' in command
-    assert command[-2:] == ['/cache/flare/stage/package/', 'peer:/cache/flare/stage/package/']
-    assert 'StrictHostKeyChecking=yes' in command[command.index('--rsh') + 1]
-    assert 'ForwardAgent=no' in command[command.index('--rsh') + 1]
-    assert call.kwargs['timeout'] == 60
+    assert command[0] == "rsync" and "--protect-args" in command
+    assert command[-2:] == ["/cache/flare/stage/package/", "peer:/cache/flare/stage/package/"]
+    assert "StrictHostKeyChecking=yes" in command[command.index("--rsh") + 1]
+    assert "ForwardAgent=no" in command[command.index("--rsh") + 1]
+    assert call.kwargs["timeout"] == 60
 
 
-@pytest.mark.parametrize('ssh,different_roots', [({'ssh_key': '/controller-only/key'}, False), ({'ssh_options': ['-p', '2222']}, False), ({}, True)])
+@pytest.mark.parametrize(
+    "ssh,different_roots", [({"ssh_key": "/controller-only/key"}, False), ({"ssh_options": ["-p", "2222"]}, False), ({}, True)]
+)
 def test_managed_direct_transfer_preserves_relay_for_unsupported_connections(ssh, different_roots):
     session, base = direct_copy_session(ssh=ssh, different_roots=different_roots)
-    assert not session.copy_prepared_package('head', 'peer', '/sparkrun-flare/stage/package', timeout=60)
+    assert not session.copy_prepared_package("head", "peer", "/sparkrun-flare/stage/package", timeout=60)
     base.execute.assert_not_called()
 
 
 def test_unavailable_peer_ssh_selects_controller_relay():
     session, base = direct_copy_session()
-    base.execute.side_effect = [HostCommandResult('head', 0), HostCommandResult('head', 255)]
-    assert not session.copy_prepared_package('head', 'peer', '/sparkrun-flare/stage/package', timeout=60)
+    base.execute.side_effect = [HostCommandResult("head", 0), HostCommandResult("head", 255)]
+    assert not session.copy_prepared_package("head", "peer", "/sparkrun-flare/stage/package", timeout=60)
 
 
 def test_started_direct_transfer_failure_is_not_hidden_by_a_relay_retry(monkeypatch):
@@ -460,8 +463,86 @@ def test_started_direct_transfer_failure_is_not_hidden_by_a_relay_retry(monkeypa
     from sparkrun_flare.preparation import _copy
 
     session, base = direct_copy_session()
-    monkeypatch.setattr(managed, 'host_command', Mock(return_value=HostCommandResult('head', 12, stderr=b'connection lost')))
-    monkeypatch.setattr(managed, 'get_feedback', lambda *args, **kwargs: object())
-    with pytest.raises(RuntimeError, match='connection lost'):
-        _copy(session, 'head', 'peer', '/sparkrun-flare/stage/package', 60)
+    monkeypatch.setattr(managed, "host_command", Mock(return_value=HostCommandResult("head", 12, stderr=b"connection lost")))
+    monkeypatch.setattr(managed, "get_feedback", lambda *args, **kwargs: object())
+    with pytest.raises(RuntimeError, match="connection lost"):
+        _copy(session, "head", "peer", "/sparkrun-flare/stage/package", 60)
     base.open_process.assert_not_called()
+
+
+def test_checkpoint_hf_mount_is_head_only_and_legacy_selection_survives_capture(managed_fixture, monkeypatch):
+    from sparkrun_flare import managed as module
+
+    setup, _, docker_events, _ = managed_fixture
+    context, facts = setup(2)
+    original = module.host_command
+
+    def legacy(*args, **kwargs):
+        result = original(*args, **kwargs)
+        return HostCommandResult(result.host, result.returncode, result.stdout + b"Checkpoint cache: legacy\n", result.stderr)
+
+    monkeypatch.setattr(module, "host_command", legacy)
+    module.prepare_managed(context, facts, "serve:test")
+    invocations = [json.loads(line) for line in docker_events.read_text().splitlines()]
+    fetch = next(args for args in invocations if "org/model@" + "a" * 40 in args and "python" in args)
+    normal_mount = next(arg for arg in fetch if arg.startswith("type=bind,src=") and arg.endswith("dst=/sparkrun-flare/hub"))
+    assert normal_mount.endswith("/hf/hub,dst=/sparkrun-flare/hub")
+    export = next(args for args in invocations if "export" in args)
+    assert f"type=bind,src={facts['head']['root']}/hub,dst=/sparkrun-flare/hub" in export
+    peer = next(args for args in invocations if "join" in args)
+    assert not any(arg.endswith("dst=/sparkrun-flare/hub") for arg in peer)
+
+
+@pytest.mark.parametrize(
+    "explicit,cluster,expected", [("/cli/hf", "/cluster/hf", "/cli/hf"), (None, "/cluster/hf", "/cluster/hf"), (None, None, None)]
+)
+def test_preparation_honors_standard_hf_cache_resolution(monkeypatch, explicit, cluster, expected):
+    from sparkrun_flare import _compat
+    from sparkrun.core import launcher
+
+    calls = []
+    monkeypatch.setattr(_compat, "scope_operation", lambda *a, **kw: (SimpleNamespace(config="config"), {}))
+    monkeypatch.setattr(
+        launcher, "resolve_effective_cache_dir", lambda value, hosts, ssh, config, dry_run: calls.append((value, hosts)) or "/resolved/hf"
+    )
+    context = SimpleNamespace(
+        options=SimpleNamespace(cache_dir=explicit, dry_run=False),
+        plan=SimpleNamespace(cluster=SimpleNamespace(cache_dir=cluster), host_list=("head", "peer")),
+        sctx=None,
+    )
+    assert _compat.preparation_cache_dir(context, {}) == "/resolved/hf"
+    assert calls == [(expected, ["head"])]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_session_cleans_checkpoint_view_after_success_or_failure(managed_fixture, monkeypatch, fail):
+    from sparkrun_flare._checkpoint import derive_checkpoint
+
+    setup, _, _, _ = managed_fixture
+    context, facts = setup(checkpoint_config={"max_position_embeddings": 2048})
+    root = Path(facts["head"]["root"])
+    key = managed.artifact_key(context.plan.recipe, facts, "serve:test", preparation_image="prep:test", hosts=context.plan.host_list)
+    target = root / "checkpoints" / key
+    snapshot = root.parent / "hf-snapshot"
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text("{}")
+    weight = snapshot / "weights.safetensors"
+    weight.write_bytes(b"existing weights")
+    original = managed.host_command
+
+    def fetch(*args, **kwargs):
+        result = original(*args, **kwargs)
+        derive_checkpoint(snapshot, target, {"max_position_embeddings": 2048}, "org/model@revision")
+        if fail:
+            raise RuntimeError("checkpoint validation interrupted")
+        return result
+
+    monkeypatch.setattr(managed, "host_command", fetch)
+    if fail:
+        with pytest.raises(RuntimeError, match="checkpoint validation interrupted"):
+            managed.prepare_managed(context, facts, "serve:test")
+    else:
+        managed.prepare_managed(context, facts, "serve:test")
+    assert not target.exists()
+    assert weight.read_bytes() == b"existing weights"
+    assert weight.stat().st_nlink == 1
