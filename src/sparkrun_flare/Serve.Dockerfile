@@ -28,7 +28,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && install -Dm755 flare-cli/target/release/flare /out/flare \
     && strip /out/flare
 
-RUN /out/flare run --help | grep -F -- '--prestaged'
+RUN /out/flare run --prestaged --help > /dev/null
 
 FROM debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad AS engine
 

@@ -174,3 +174,34 @@ def test_ordinary_serving_reuses_base_without_build_or_git(build_fixture, monkey
     state = json.loads(path.read_text())
     assert state["builds"] == [] and not state.get("pulls")
     assert result["image"].startswith("ghcr.io/")
+
+
+def test_cli_smoke_check_change_preserves_previous_engine_reuse(build_fixture):
+    from pathlib import Path
+    import hashlib
+
+    from sparkrun_flare._serving_policy import PARSER_CHECK_ENGINE_RECIPE, PREVIOUS_ENGINE_RECIPE
+
+    dockerfile = Path(__file__).resolve().parents[1] / "src/sparkrun_flare/Serve.Dockerfile"
+    current = dockerfile.read_text()
+    previous = current.replace(
+        "RUN /out/flare run --prestaged --help > /dev/null",
+        "RUN /out/flare run --help | grep -F -- '--prestaged'",
+    )
+
+    def engine(source):
+        return hashlib.sha256(source.split("\n# SPARKRUN_FLARE_AUGMENTATION\n", 1)[0].encode()).hexdigest()
+
+    assert engine(previous) == PREVIOUS_ENGINE_RECIPE
+    assert engine(current) == PARSER_CHECK_ENGINE_RECIPE
+    original, path, _ = build_fixture
+    settings = serving_settings(original)
+    row, identity = base_image(settings)
+    identity["engine"]["recipe"] = PREVIOUS_ENGINE_RECIPE
+    identity["dockerfile"] = hashlib.sha256(previous.encode()).hexdigest()
+    row["Config"]["Labels"]["io.sparkrun.flare.build"] = json.dumps(identity)
+    path.write_text(json.dumps({"images": {"resident:previous-probe": row}, "builds": []}))
+    _build_host.build(settings)
+    state = json.loads(path.read_text())
+    assert state["attempts"] == ["overlay"]
+    assert "--bin flare " not in state["dockerfiles"][0]

@@ -146,8 +146,8 @@ jobs:
             AFTER=$(docker run --rm --network none --entrypoint sha256sum "$IMAGE-$ARCHITECTURE" /usr/local/bin/flare)
             test "$BEFORE" = "$AFTER"
           fi
-          docker run --rm "$IMAGE-$ARCHITECTURE" run --help > flare-run-help.txt
-          grep -F -- '--prestaged' flare-run-help.txt
+          # Internal options may be hidden from help; check parser acceptance.
+          docker run --rm "$IMAGE-$ARCHITECTURE" run --prestaged --help > flare-run-help.txt
           if docker run --rm --entrypoint sparkrun-flare-core "$IMAGE-$ARCHITECTURE" > helper.log 2>&1; then
             echo 'Metadata helper unexpectedly accepted missing arguments'
             exit 1
