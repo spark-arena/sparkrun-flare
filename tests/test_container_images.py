@@ -263,6 +263,7 @@ def test_preparation_context_stages_reviewed_python_notices(tmp_path, monkeypatc
         if url.endswith("hyperflare-inference.git"):
             (destination / "flare-cli/src").mkdir(parents=True)
             (destination / "flare-cli/Cargo.toml").write_text('[package]\nname = "fixture"\nversion = "0.1.0"\n')
+
     monkeypatch.setattr(_build_host, "checkout_source", checkout)
     plan = ci.plan("a" * 40, "arm64", PREPARE_IMAGE_REPOSITORY, kind="prepare", recipes_git_revision="b" * 40)
     destination = tmp_path / "context"
@@ -272,3 +273,72 @@ def test_preparation_context_stages_reviewed_python_notices(tmp_path, monkeypatc
     assert set(manifest["packages"]) == {"cuda-toolkit==13.2.2", "nvidia-ml-py==13.620.70", "tokenizers==0.23.2"}
     assert "Apache License" in (assets / "tokenizers-0.23.2-LICENSE").read_text()
     assert "NVIDIA Corporation" in (assets / "nvidia-ml-py-13.620.70-LICENSE").read_text()
+
+
+@pytest.mark.parametrize("git_url", [None, "https://github.com/local-inference-lab/hyperflare-recipes.git"])
+def test_ci_source_resolution_recovers_from_git_transport_failure(monkeypatch, capsys, git_url):
+    from unittest.mock import Mock
+
+    revision = "a" * 40
+    run = Mock(
+        side_effect=[
+            subprocess.CalledProcessError(128, "git", stderr="fatal: Could not resolve host: github.com"),
+            subprocess.CompletedProcess("git", 0, revision + "\trefs/heads/main\n"),
+        ]
+    )
+    sleep = Mock()
+    monkeypatch.setattr(ci.subprocess, "run", run)
+    monkeypatch.setattr(ci.time, "sleep", sleep)
+    assert ci.resolve("main", git_url=git_url) == revision
+    assert run.call_count == 2
+    sleep.assert_called_once_with(2)
+    assert all(call.args[0][-2] == (git_url or ci.module("_image").DEFAULT_GIT_URL) for call in run.call_args_list)
+    output = capsys.readouterr()
+    assert not output.out
+    assert "Could not resolve host" in output.err and "retrying" in output.err
+
+
+def test_ci_source_resolution_timeout_is_bounded_and_retains_reason(monkeypatch):
+    from unittest.mock import Mock
+
+    run = Mock(side_effect=subprocess.TimeoutExpired("git", 60))
+    sleep = Mock()
+    monkeypatch.setattr(ci.subprocess, "run", run)
+    monkeypatch.setattr(ci.time, "sleep", sleep)
+    with pytest.raises(RuntimeError, match="attempt 3/3.*timed out after 60 seconds"):
+        ci.resolve("main")
+    assert run.call_count == 3
+    assert [call.args[0] for call in sleep.call_args_list] == [2, 4]
+
+
+def test_ci_source_resolution_exhausted_transport_retries_reports_git_stderr(monkeypatch):
+    from unittest.mock import Mock
+
+    run = Mock(side_effect=subprocess.CalledProcessError(128, "git", stderr="fatal: remote returned HTTP 503"))
+    monkeypatch.setattr(ci.subprocess, "run", run)
+    monkeypatch.setattr(ci.time, "sleep", lambda seconds: None)
+    with pytest.raises(RuntimeError, match="attempt 3/3.*HTTP 503"):
+        ci.resolve("main")
+    assert run.call_count == 3
+
+
+def test_ci_source_resolution_missing_main_fails_without_retry(monkeypatch):
+    from unittest.mock import Mock
+
+    run = Mock(side_effect=subprocess.CalledProcessError(2, "git", stderr=""))
+    sleep = Mock()
+    monkeypatch.setattr(ci.subprocess, "run", run)
+    monkeypatch.setattr(ci.time, "sleep", sleep)
+    with pytest.raises(RuntimeError, match="refs/heads/main was not found"):
+        ci.resolve("main")
+    run.assert_called_once()
+    sleep.assert_not_called()
+
+
+def test_ci_pinned_revision_needs_no_git_lookup(monkeypatch):
+    from unittest.mock import Mock
+
+    run = Mock(side_effect=AssertionError("pinned revision must not access Git"))
+    monkeypatch.setattr(ci.subprocess, "run", run)
+    assert ci.resolve("b" * 40) == "b" * 40
+    run.assert_not_called()

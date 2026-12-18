@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,13 +40,32 @@ def resolve(reference, *, git_url=None):
     if reference != "main":
         raise ValueError("upstream_ref must be main or a full lowercase commit SHA")
     image = module("_image")
-    result = subprocess.run(
-        ["git", "-c", "protocol.ext.allow=never", "ls-remote", "--exit-code", git_url or image.DEFAULT_GIT_URL, "refs/heads/main"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=True,
-    )
+    url = git_url or image.DEFAULT_GIT_URL
+    for attempt in range(1, 4):
+        try:
+            result = subprocess.run(
+                ["git", "-c", "protocol.ext.allow=never", "ls-remote", "--exit-code", url, "refs/heads/main"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=True,
+            )
+            break
+        except subprocess.CalledProcessError as error:
+            detail = (error.stderr or "").strip() or (
+                "refs/heads/main was not found" if error.returncode == 2 else f"Git exited {error.returncode}"
+            )
+            retry = error.returncode == 128
+        except subprocess.TimeoutExpired:
+            detail, retry = "Git lookup timed out after 60 seconds", True
+        # Keep diagnostics on stderr so GITHUB_OUTPUT's machine-readable values
+        # remain intact. Never substitute a stale revision after a failed lookup.
+        message = f"Cannot resolve {url} main (attempt {attempt}/3): {detail[-2000:]}"
+        if not retry or attempt == 3:
+            raise RuntimeError(message) from None
+        delay = 2**attempt
+        print(f"{message}; retrying in {delay}s", file=sys.stderr, flush=True)
+        time.sleep(delay)
     refs = dict(line.split()[::-1] for line in result.stdout.splitlines())
     revision = refs.get("refs/heads/main", "")
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
