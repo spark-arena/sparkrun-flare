@@ -25,8 +25,14 @@ PREVIOUS_ENGINE_RECIPE = "345b6d5d87e348f19f5d5688dfd63bf26cb0fd4d5300bdb28baa9e
 PARSER_CHECK_ENGINE_RECIPE = "a02a8dfcf74f4fb5a1c9d102a1181d9f4fe68894764bcaae0f528c7412e163c6"
 
 
+# Older revisions receive an empty, unused directory for the new source COPY;
+# their compiler/runtime options are unchanged. Revisions requiring flare-code
+# could not build with the earlier recipe, so no such old engine can be reused.
+OPTIONAL_CODE_ENGINE_RECIPE = "1f9f5b2c7354aff47427a987401648cae17fd83441c72a6d79fa13ac2f3f7407"
+
+
 def _engine_contract(engine):
-    if engine == {"version": 1, "recipe": PARSER_CHECK_ENGINE_RECIPE}:
+    if any(engine == {"version": 1, "recipe": recipe} for recipe in (PARSER_CHECK_ENGINE_RECIPE, OPTIONAL_CODE_ENGINE_RECIPE)):
         return {"version": 1, "recipe": PREVIOUS_ENGINE_RECIPE}
     return engine
 

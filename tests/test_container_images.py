@@ -165,12 +165,19 @@ def test_ci_rejects_mutable_or_arbitrary_source_refs(reference):
 
 
 @pytest.mark.parametrize("relative", [False, True])
-def test_shared_context_stager_preserves_upstream_and_installs_helper_at_exact_revision(tmp_path, monkeypatch, relative):
+@pytest.mark.parametrize("has_code_crate", [False, True])
+def test_shared_context_stager_preserves_upstream_and_installs_helper_at_exact_revision(tmp_path, monkeypatch, relative, has_code_crate):
     source = tmp_path / "upstream"
     (source / "flare-cli/src").mkdir(parents=True)
     git(source, "init", "--initial-branch=main")
     (source / "flare-cli/Cargo.toml").write_text('[package]\nname = "fixture"\nversion = "0.1.0"\n')
     (source / "flare-cli/src/main.rs").write_text("before\n")
+    if has_code_crate:
+        (source / "flare-code/src").mkdir(parents=True)
+        (source / "flare-code/Cargo.toml").write_text('[package]\nname = "flare-code"\nversion = "0.1.0"\n')
+        (source / "flare-code/src/lib.rs").write_text("// upstream crate\n")
+        with (source / "flare-cli/Cargo.toml").open("a") as manifest:
+            manifest.write('[dependencies]\nflare-code = { path = "../flare-code" }\n')
     revision = commit(source, "pinned")
     (source / "flare-cli/src/main.rs").write_text("after\n")
     commit(source, "moving head")
@@ -192,6 +199,14 @@ def test_shared_context_stager_preserves_upstream_and_installs_helper_at_exact_r
     assert 'name = "sparkrun-flare-core"' in (target / "flare-cli/Cargo.toml").read_text()
     assert (target / "Dockerfile.sparkrun").read_text() == settings["dockerfile"]
     assert ".git\n" in (target / ".dockerignore").read_text()
+    assert (target / "flare-code").is_dir()
+    if has_code_crate:
+        assert (target / "flare-code/src/lib.rs").read_text() == "// upstream crate\n"
+        assert git(target, "diff", "--", "flare-code") == ""
+    else:
+        assert not list((target / "flare-code").iterdir())
+    for name in ("Serve.Dockerfile", "ServeOverlay.Dockerfile"):
+        assert "COPY flare-code/ flare-code/" in (ROOT / "src/sparkrun_flare" / name).read_text()
 
 
 @pytest.mark.parametrize("fault", [None, "helper", "legacy_patch", "source", "architecture", "incomplete"])

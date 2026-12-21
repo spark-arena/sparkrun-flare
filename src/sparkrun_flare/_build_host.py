@@ -205,6 +205,10 @@ def prepare_context(checkout, settings):
             + settings["git_revision"],
         )
         checkout_source(checkout, settings["git_url"], settings["git_revision"])
+        if settings.get("kind", "serve") == "serve":
+            # Newer engines require this crate. Older pinned engines do not
+            # contain it; retain a valid COPY source without modifying their code.
+            (checkout / "flare-code").mkdir(exist_ok=True)
     if settings.get("kind") == "prepare":
         progress("recipes_fetch", "Fetching the pinned preparation recipes")
         checkout_source(Path(checkout) / "sparkrun-recipes", settings["recipes_git_url"], settings["recipes_git_revision"])
