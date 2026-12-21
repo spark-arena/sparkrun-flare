@@ -99,7 +99,6 @@ _UNSUPPORTED = {
     "max_concurrency": "use the portable max_num_seqs setting",
 }
 _CHOICES = {
-    "kv_cache_limit": {"memory", "context", "concurrency"},
     "scheduler_policy": {"balanced", "throughput"},
     "embedding_table_storage": {"disk", "ram"},
     "lossless_kv_compression": {"cpu", "gpu", "off"},
@@ -322,6 +321,14 @@ class FlareRuntime(RuntimePlugin):
                 raise ValueError(f"{first} and {second} conflict")
         if values["prefix_cache_pool_ca"] is not None and not values["prefix_cache_pool"]:
             raise ValueError("prefix_cache_pool_ca requires prefix_cache_pool")
+        if values["kv_cache_limit"] is not None:
+            limit = values["kv_cache_limit"]
+            if isinstance(limit, str) and limit in {"auto", "memory", "context", "concurrency"}:
+                pass
+            elif (type(limit) is int or isinstance(limit, str) and limit.isascii() and limit.isdecimal()) and 0 < int(limit) < 2**64:
+                values["kv_cache_limit"] = str(int(limit))
+            else:
+                raise ValueError("kv_cache_limit must be one of auto, memory, context, concurrency, or a positive 64-bit token count")
         for key, choices in _CHOICES.items():
             if values[key] is not None and (not isinstance(values[key], (str, int)) or values[key] not in choices):
                 raise ValueError(f"{key} must be one of {', '.join(map(str, sorted(choices)))}")

@@ -288,3 +288,15 @@ def test_pool_cache_and_speculation_options():
 def test_hyperflare_option_validation(defaults, match):
     with pytest.raises(ValueError, match=match):
         command(defaults)
+
+
+@pytest.mark.parametrize("limit", ["auto", "memory", "context", "concurrency", 4194304, "4194304", 2**64 - 1])
+def test_kv_cache_limit_accepts_native_policies_and_explicit_token_counts(limit):
+    argv = shlex.split(command({"kv_cache_limit": limit}))
+    assert argv[argv.index("--kv-cache-limit") + 1] == str(limit)
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, False, 1.5, "4M", "+12", "0", "1.0", "-1", "１２", 2**64, [], {}])
+def test_kv_cache_limit_rejects_values_the_native_parser_cannot_use(limit):
+    with pytest.raises(ValueError, match="kv_cache_limit"):
+        command({"kv_cache_limit": limit})

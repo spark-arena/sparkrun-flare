@@ -1061,7 +1061,19 @@ Settings belong in the recipe's `defaults:` or normal `-o key=value` overrides.
 | `embedding_table_workers` | Disk workers per table: `1`, `2`, `4`, or `8` |
 | `verify_weights` | Boolean enabling Flare's stored-weight verification |
 
-Disk cache paths need writable mounts. Mount API-key files separately; the
+For a persistent disk prefix cache, set `prefix_cache_disk` to a path under
+`/cache/runtime`, such as `/cache/runtime/prefix-tp1`, and set
+`prefix_cache_disk_limit` to its desired size. The plugin uses Sparkrun's normal
+runtime-cache settings to create the host directory and mount it read/write on
+every serving host. Cache roots and model isolation follow `runtime_cache`;
+TP variants can use separate subdirectories. Disabling or failing to resolve
+this managed cache produces an error before serving. Other disk paths require
+your own writable `executor_config.volumes` mount.
+
+`kv_cache_limit` accepts `auto`, `memory`, `context`, `concurrency`, or a positive
+64-bit token count such as `4194304`, matching the native Flare CLI.
+
+Mount API-key files separately; the
 plugin does not read a remote key back onto the controller or automatically
 configure proxy/readiness authentication from `api_key_file`. Configure client
 credentials explicitly when using authenticated serving.

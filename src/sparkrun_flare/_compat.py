@@ -340,6 +340,33 @@ def prepare_runtime_activation(context, state):
     executor = executors[context.hosts[0]]
     executor.bind_host_executors(executors)
     runtime.executor = executor
+    # Opt explicit disk-cache paths into the host's normal cache lifecycle.
+    # Other paths retain their existing user-supplied mount semantics.
+    runtime_cache = None
+    prefix_disk = selected_recipe.build_config_chain(selected_overrides).get("prefix_cache_disk")
+    if isinstance(prefix_disk, str) and (prefix_disk == "/cache/runtime" or prefix_disk.startswith("/cache/runtime/")):
+        from sparkrun.core.launcher import resolve_launch_runtime_cache
+
+        if ".." in prefix_disk.split("/"):
+            raise ValueError("managed prefix_cache_disk cannot escape /cache/runtime")
+        runtime_cache = resolve_launch_runtime_cache(
+            runtime=runtime,
+            recipe=selected_recipe,
+            overrides=selected_overrides,
+            config=scoped.config,
+            cluster=plan.cluster,
+            host_list=list(context.hosts),
+            ssh_kwargs=ssh,
+            image=context.container_image,
+            cli_override=None if options.runtime_cache is None else {"enabled": options.runtime_cache},
+            probe_image=executor.needs_image,
+            dry_run=options.dry_run,
+        )
+        if runtime_cache is None:
+            raise ValueError("prefix_cache_disk under /cache/runtime requires an enabled, available runtime cache")
+        if not options.dry_run:
+            for host, host_executor in executors.items():
+                host_executor.ensure_runtime_cache(runtime_cache, [host], ssh_kwargs=ssh)
     cluster_env = plan.cluster.resolve_env() if getattr(plan.cluster, "env", None) else {}
     kwargs = dict(
         hosts=list(context.hosts),
@@ -358,6 +385,7 @@ def prepare_runtime_activation(context, state):
         init_port=options.init_port,
         env={**cluster_env, **(plan.recipe.env or {})},
         cache_dir=context.effective_cache_dir,
+        runtime_cache=runtime_cache,
         comm_env=context.comm_env,
         ib_ip_map=context.ib_ip_map,
         ib_iface_map=context.ib_iface_map,
