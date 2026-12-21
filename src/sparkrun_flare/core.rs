@@ -15,7 +15,12 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[cfg(test)]
 fn plan(primary: &Path, profiles: &[Publisher], tp: u32, rank: u32) -> Result<Value> {
+    plan_deployment(primary, profiles, tp, rank, None)
+}
+
+fn plan_deployment(primary: &Path, profiles: &[Publisher], tp: u32, rank: u32, deployment_id: Option<&str>) -> Result<Value> {
     if tp == 0 || rank >= tp {
         return Err("rank must be within the selected TP size".into());
     }
@@ -24,16 +29,18 @@ fn plan(primary: &Path, profiles: &[Publisher], tp: u32, rank: u32) -> Result<Va
     let mut matches = Vec::new();
     let mut tensor_parallel_sizes = BTreeSet::new();
     for index in 0..catalog.core().deployments.len() {
-        let size = catalog.deployment_body(index)?.tensor_parallel;
+        let body = catalog.deployment_body(index)?;
+        let size = body.tensor_parallel;
         tensor_parallel_sizes.insert(size);
-        if size == tp {
+        if size == tp && deployment_id.is_none_or(|id| body.deployment_id == id) {
             matches.push(index);
         }
     }
     if matches.len() != 1 {
-        return Err("SPARKRUN_FLARE_UNAVAILABLE core must have exactly one deployment with the requested TP size".into());
+        return Err("SPARKRUN_FLARE_UNAVAILABLE core must have exactly one deployment matching the requested TP size and deployment ID; set flare.download.deployment to disambiguate".into());
     }
     let deployment = catalog.deployment_body(matches[0])?;
+    let selected_id = deployment.deployment_id.clone();
     let architecture = deployment.architecture;
     let contract = deployment.contract;
     let verified = catalog.into_deployment(matches[0], Some(rank))?;
@@ -56,7 +63,7 @@ fn plan(primary: &Path, profiles: &[Publisher], tp: u32, rank: u32) -> Result<Va
             files.insert(location.file.clone());
         }
     }
-    Ok(json!({"rank": rank, "tensor_parallel": tp, "tensor_parallel_sizes": tensor_parallel_sizes, "files": files, "architecture": architecture,
+    Ok(json!({"deployment": selected_id, "rank": rank, "tensor_parallel": tp, "tensor_parallel_sizes": tensor_parallel_sizes, "files": files, "architecture": architecture,
         "contract": contract.map(|value| json!({"max_sequence_tokens": value.max_sequence_tokens,
             "prefill_chunk_size": value.prefill_chunk_size, "max_active": max_active,
             "pages": value.pages, "page_tokens": value.page_tokens})),
@@ -74,25 +81,32 @@ fn run() -> Result<()> {
     } else {
         6
     };
-    if args.len() != expected {
+    if args.len() < expected {
         return Err(
-            "usage: sparkrun-flare-core plan|verify|accept PRIMARY PROFILE TP RANK [TRUST_STORE]"
+            "usage: sparkrun-flare-core plan|verify|accept PRIMARY PROFILE TP RANK [TRUST_STORE] [--deployment ID]"
                 .into(),
         );
     }
+    let deployment = match &args[expected..] {
+        [] => None,
+        [flag, id] if flag == "--deployment" && !id.is_empty() => Some(id.as_str()),
+        _ => return Err("expected optional --deployment ID after the operation arguments".into()),
+    };
     let profiles: Vec<Publisher> = serde_json::from_slice(&fs::read(&args[3])?)?;
     let tp: u32 = args[4].parse()?;
     let rank: u32 = args[5].parse()?;
-    let value = plan(Path::new(&args[2]), &profiles, tp, rank)?;
+    let value = plan_deployment(Path::new(&args[2]), &profiles, tp, rank, deployment)?;
     match args[1].as_str() {
         "plan" => {}
         "verify" => {
-            let core = VerifiedCore::open_tensor_parallel(
+            let core = if let Some(id) = deployment {
+                VerifiedCore::open_deployment_id(Path::new(&args[2]), &profiles, id, if tp > 1 { Some(rank) } else { None })?
+            } else { VerifiedCore::open_tensor_parallel(
                 Path::new(&args[2]),
                 &profiles,
                 tp,
                 if tp > 1 { Some(rank) } else { None },
-            )?;
+            )? };
             core.verify_stored_data()?;
         }
         "accept" => {
@@ -100,6 +114,7 @@ fn run() -> Result<()> {
                 Path::new(&args[2]),
                 &flare::trust::ReviewOptions {
                     publisher_keys: vec![args[3].clone().into()],
+                    deployment_id: deployment.map(str::to_owned),
                     hub: flare::options::HubOptions {
                         offline: true,
                         ..Default::default()
@@ -147,6 +162,11 @@ mod tests {
 
     fn fixture_with_capacity(parent: &Path, tp: u32, prefill: u32, key: &Ed25519KeyPair,
                              contract_active: Option<u64>, execution_active: Option<u64>) -> (std::path::PathBuf, Publisher) {
+        fixture_named(parent, tp, prefill, key, contract_active, execution_active, &format!("gb10-tp{tp}"))
+    }
+
+    fn fixture_named(parent: &Path, tp: u32, prefill: u32, key: &Ed25519KeyPair,
+                     contract_active: Option<u64>, execution_active: Option<u64>, deployment_id: &str) -> (std::path::PathBuf, Publisher) {
         let directory = parent.join("core");
         fs::create_dir_all(&directory).unwrap();
         let public_key = key.public_key().as_ref().try_into().unwrap();
@@ -167,7 +187,7 @@ mod tests {
             ranks.push(export::PublishRank {
                 body: wire::RankBody {
                     rank,
-                    deployment_id: format!("gb10-tp{tp}"),
+                    deployment_id: deployment_id.into(),
                     context: Some(Default::default()),
                     execution: execution_active.map(|max_active| flare_helios::runtime_core::wire::Execution {
                         max_active, ..Default::default()
@@ -250,7 +270,7 @@ mod tests {
             deployments: vec![export::PublishDeployment {
                 payloads: vec![],
                 body: wire::DeploymentBody {
-                    deployment_id: format!("gb10-tp{tp}"),
+                    deployment_id: deployment_id.into(),
                     architecture: vec![12, 1],
                     tensor_parallel: tp,
                     contract: Some(contract),
@@ -269,6 +289,36 @@ mod tests {
         };
         export::publish(&request, key, export::Destination::Directory(&directory)).unwrap();
         (directory, publisher)
+    }
+
+    #[test]
+    fn explicit_deployment_disambiguates_same_tp_catalog_and_binds_rank_payloads() {
+        use flare_helios::core::conversion::{combine, CombineRequest};
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let key = Ed25519KeyPair::from_pkcs8(
+            Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap().as_ref()
+        ).unwrap();
+        let (resident, publisher) = fixture_named(&root.join("resident"), 2, 4096, &key, Some(32), None, "resident");
+        let (pooled, _) = fixture_named(&root.join("pooled"), 2, 2048, &key, Some(4), None, "pooled");
+        let combined = root.join("combined");
+        combine(&CombineRequest {
+            sources: &[resident, pooled], output: &combined, publishers: std::slice::from_ref(&publisher),
+            accepted: "example", target_accepted: "example", target_publisher: None, key: &key,
+        }).unwrap();
+        assert!(plan(&combined, std::slice::from_ref(&publisher), 2, 0).is_err());
+        assert!(plan_deployment(&combined, std::slice::from_ref(&publisher), 1, 0, Some("resident")).is_err());
+        assert!(plan_deployment(&combined, std::slice::from_ref(&publisher), 2, 0, Some("missing")).is_err());
+        for (id, prefill, concurrency) in [("resident", 4096, 32), ("pooled", 2048, 4)] {
+            for rank in 0..2 {
+                let value = plan_deployment(&combined, std::slice::from_ref(&publisher), 2, rank, Some(id)).unwrap();
+                assert_eq!(value["deployment"], id);
+                assert_eq!(value["contract"]["prefill_chunk_size"], prefill);
+                assert_eq!(value["contract"]["max_active"], concurrency);
+                VerifiedCore::open_deployment_id(&combined, std::slice::from_ref(&publisher), id, Some(rank))
+                    .unwrap().verify_stored_data().unwrap();
+            }
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ from sparkrun.plugins import RuntimePlugin
 # Serving options follow NVIDIA/hyperflare-inference 45e1c1ad, flare-cli/src/cli.rs.
 # Preparation settings deliberately have no serving translation.
 _FLAGS = {
+    "deployment": "--deployment",
     "host": "--host",
     "port": "--port",
     "served_model_name": "--served-model-name",
@@ -291,6 +292,9 @@ class FlareRuntime(RuntimePlugin):
             if values["served_model_name"] is None:
                 values["served_model_name"] = recipe.model
             settings = recipe.plugin_item("flare")["download"]
+            if values["deployment"] is not None and values["deployment"] != settings.get("deployment"):
+                raise ValueError("published cores select deployment through flare.download.deployment")
+            values["deployment"] = settings.get("deployment")
             if values["publisher_keys"] is not None or values["trust_store"] is not None:
                 raise ValueError("published cores manage publisher_keys and trust_store inside the configured HF model cache")
             values["publisher_keys"] = values["publisher_keys"] or [

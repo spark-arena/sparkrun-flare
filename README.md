@@ -70,6 +70,12 @@ verifies the pinned core's signatures before requesting approval. The validated
 profile is cached with the selected rank for repeat and offline runs. Model
 payloads always come from the pinned hardware commit.
 
+When a catalog contains several deployments with the same TP size (for example,
+resident and pooled variants), set `flare.download.deployment` to the exact signed
+deployment ID. The selection applies to payload planning, verification, publisher
+acceptance and every serving rank, and has its own cache directory. An omitted
+selection still requires a unique deployment for the requested TP size.
+
 `model_revision` must be a full commit SHA. For a multi-host core, set
 `tensor_parallel`, `min_nodes`, and `max_nodes` to its prepared rank count.
 For a single-host core, use `max_nodes: 1`; `min_nodes` defaults to one.

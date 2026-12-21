@@ -679,3 +679,35 @@ def test_certificate_error_is_diagnostic_without_retries(tmp_path, monkeypatch):
     monkeypatch.setattr(host.time, "sleep", lambda delay: pytest.fail("certificate errors must not retry"))
     with pytest.raises(host.NetworkFailure, match="TLS certificate verification failed.*20"):
         host.request(item, "weights.bin")
+
+
+@pytest.mark.parametrize("operation", ["plan", "verify", "accept"])
+def test_explicit_deployment_reaches_native_helper_after_trust_argument(tmp_path, monkeypatch, operation):
+    item = settings(tmp_path, "https://example.invalid")
+    item.update(native=["native-helper"], deployment="gb10-tp1")
+    calls = []
+    def invoke(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout='{"deployment":"gb10-tp1"}', stderr="")
+    monkeypatch.setattr(host.subprocess, "run", invoke)
+    assert host.native(item, operation)["deployment"] == "gb10-tp1"
+    argv = calls[0]
+    assert argv[-2:] == ["--deployment", "gb10-tp1"]
+    assert (argv[-3].endswith("/trust.toml")) == (operation == "accept")
+
+
+def test_published_deployment_binds_cache_identity_and_serve_commands(self_recipe):
+    base = dict(world=4, model="org/core", model_revision="a" * 40)
+    resident = self_recipe(**base, flare={"download": {**DOWNLOAD, "deployment": "resident"}})
+    pooled = self_recipe(**base, flare={"download": {**DOWNLOAD, "deployment": "pooled"}})
+    assert source_key(resident, 4) != source_key(pooled, 4)
+    runtime = FlareRuntime()
+    for rank in range(4):
+        argv = shlex.split(runtime.generate_node_command(resident, {}, "10.0.0.1", 4, rank))
+        assert argv[argv.index("--deployment") + 1] == "resident"
+        assert argv[3] == primary_path(resident, rank, 4)
+    with pytest.raises(ValueError, match="flare.download.deployment"):
+        runtime.generate_node_command(resident, {"deployment": "pooled"}, "10.0.0.1", 4, 0)
+    from sparkrun.core.recipe import RecipeError
+    with pytest.raises(RecipeError, match="deployment"):
+        self_recipe(**base, flare={"download": {**DOWNLOAD, "deployment": ""}})

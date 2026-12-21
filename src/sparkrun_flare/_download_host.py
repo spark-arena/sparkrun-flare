@@ -362,6 +362,8 @@ def native(settings, operation, rank=None):
     ]
     if operation == "accept":
         argv.append(convert(root / "trust.toml"))
+    if settings.get("deployment") is not None:
+        argv.extend(["--deployment", settings["deployment"]])
     result = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if result.returncode:
         raise RuntimeError("native core verification failed: " + result.stderr[-8192:])

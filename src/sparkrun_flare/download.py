@@ -37,6 +37,9 @@ def is_published(recipe):
 
 def source_key(recipe, world):
     identity = [*coordinates(recipe), world]
+    deployment = (recipe.plugin_item("flare") or {}).get("download", {}).get("deployment")
+    if deployment is not None:
+        identity.append(deployment)
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
 
 
@@ -47,7 +50,7 @@ def primary_path(recipe, rank, world):
 def parse_download(value, recipe):
     if not isinstance(value, dict):
         raise ValueError("flare.download must be a mapping")
-    allowed = {"publisher_namespace", "publisher_fingerprint", "timeout", "max_workers", "repository", "revision"}
+    allowed = {"publisher_namespace", "publisher_fingerprint", "timeout", "max_workers", "repository", "revision", "deployment"}
     if set(value) - allowed:
         raise ValueError("unknown flare.download settings: " + ", ".join(sorted(set(value) - allowed)))
     if ("repository" in value) != ("revision" in value):
@@ -62,6 +65,7 @@ def parse_download(value, recipe):
     if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
         raise ValueError("flare.download.publisher_fingerprint must be a lowercase SHA-256 fingerprint")
     return {
+        **({"deployment": _text(value["deployment"], "flare.download.deployment")} if "deployment" in value else {}),
         "publisher_namespace": namespace,
         "publisher_fingerprint": fingerprint,
         "timeout": _integer(value.get("timeout", 14400), "flare.download.timeout"),
