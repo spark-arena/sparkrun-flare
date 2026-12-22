@@ -9,7 +9,7 @@ import pytest
 from sparkrun_flare import _build_host, registry
 from sparkrun_flare._image import container_assets, serving_base_reference
 from sparkrun_flare.builder import build_identity
-from test_builder import build_fixture as build_fixture, registry_image
+from test_builder import build_fixture as build_fixture, registry_image, self_recipe as self_recipe
 from test_plugin import cli_env as cli_env, cli, ROOT
 
 
@@ -210,3 +210,67 @@ def test_source_staging_and_smoke_changes_preserve_previous_engine_reuse(build_f
     state = json.loads(path.read_text())
     assert state["attempts"] == ["overlay"]
     assert "--bin flare " not in state["dockerfiles"][0]
+
+
+@pytest.mark.parametrize("deployment", [None, "gb10-tp1"])
+@pytest.mark.parametrize("capacity_metadata", [None, False])
+def test_builder_augments_old_helper_for_deployment_selection(build_fixture, self_recipe, monkeypatch, deployment, capacity_metadata):
+    from sparkrun_flare import _compat
+    from sparkrun_flare.builder import FlareBuilder
+    from sparkrun.transports.session import HostCommandResult
+
+    original, path, _ = build_fixture
+    settings = serving_settings(original)
+    row, _ = base_image(settings)
+    path.write_text(json.dumps({"images": {"resident:old-helper": row}, "builds": []}))
+    payloads = []
+
+    class Session:
+        def execute(self, selected, argv, **kwargs):
+            payload = json.loads(argv[-1])
+            payloads.append(payload)
+            result = _build_host.build(payload)
+            return HostCommandResult(selected, 0, stdout=json.dumps(result).encode())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(_compat, "build_session", lambda ssh: Session())
+    download = {"publisher_namespace": "example", "publisher_fingerprint": "b" * 64}
+    if deployment:
+        download["deployment"] = deployment
+    recipe = self_recipe(model="org/core", model_revision="a" * 40, flare={
+        "download": download,
+        "build": {key: settings[key] for key in ("git_url", "git_revision", "recipes_git_url", "recipes_git_revision", "platform", "timeout")},
+    })
+    builder_context = {} if capacity_metadata is None else {"require_capacity_metadata": capacity_metadata}
+    FlareBuilder().prepare("", recipe, ["head"], transfer_mode="delegated", ssh_kwargs={}, builder_context=builder_context)
+    state = json.loads(path.read_text())
+    assert payloads[0]["reuse_compatible_engine"] is (deployment is None)
+    assert state.get("attempts", []) == (["overlay"] if deployment else [])
+    if deployment:
+        assert "--bin sparkrun-flare-core" in state["dockerfiles"][0]
+        assert "--bin flare " not in state["dockerfiles"][0]
+
+
+@pytest.mark.parametrize("deployment", [None, "gb10-tp1"])
+def test_image_build_hook_retains_helper_identity_when_deployment_is_selected(self_recipe, monkeypatch, tmp_path, deployment):
+    from types import SimpleNamespace
+    from sparkrun_flare import _compat, builder
+    from sparkrun_flare.recipe import build_preparation
+
+    settings = builder.parse_build({"git_revision": "a" * 40, "platform": "linux/arm64"})
+    base = "ghcr.io/spark-arena/sparkrun-flare@sha256:" + "b" * 64
+    monkeypatch.setattr(builder, "resolve_build_source", lambda *a, **kw: {**settings, "serving_base_image": base})
+    monkeypatch.setattr(_compat, "scope_operation", lambda *a, **kw: (SimpleNamespace(config=SimpleNamespace(cache_dir=tmp_path)), {}))
+    download = {"publisher_namespace": "example", "publisher_fingerprint": "b" * 64}
+    if deployment:
+        download["deployment"] = deployment
+    recipe = self_recipe(model="org/core", model_revision="a" * 40, flare={"download": download, "build": settings})
+    context = SimpleNamespace(
+        recipe=recipe, plan=SimpleNamespace(cluster=None, host_list=["head"], offline=None), sctx=None,
+        options=SimpleNamespace(builder_context={}, dry_run=False, rebuild=False),
+    )
+    build_preparation(context)
+    expected = builder.image_reference({**settings, "kind": "serve"}) if deployment else base
+    assert recipe.container == expected

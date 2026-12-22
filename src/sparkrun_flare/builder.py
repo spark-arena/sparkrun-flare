@@ -58,6 +58,17 @@ def build_settings(recipe):
     return parse_build((recipe.plugin_item("flare") or {}).get("build", {}))
 
 
+def requires_current_helper(recipe, *, require_capacity_metadata=None):
+    """Gate unchanged engine reuse on every operation needing the current helper."""
+    item = recipe.plugin_item("flare") or {}
+    if require_capacity_metadata is None:
+        require_capacity_metadata = "download" in item and "prepare" in item
+    # A caller may disable preparation capacity checks, but that cannot disable
+    # the helper CLI extension used by an explicit published deployment.
+    deployment = (item.get("download") or {}).get("deployment")
+    return bool(require_capacity_metadata or deployment is not None)
+
+
 def resolve_build_source(settings, *, cache_dir=None, offline=False, dry_run=False, feedback=None):
     """Resolve main once to an immutable commit; offline runs reuse that resolution."""
     # Recipe sources affect preparation only. Resolve them even when the engine
@@ -279,9 +290,8 @@ class FlareBuilder(BuilderPlugin):
             "ghcr.io/spark-arena/sparkrun-flare:upstream-" + settings["git_revision"] if payload["serving_base"] else None
         )
         payload["rebuild"] = bool((recipe.builder_config or {}).get("rebuild"))
-        item = recipe.plugin_item("flare") or {}
-        payload["reuse_compatible_engine"] = settings.get("kind", "serve") == "serve" and not (builder_context or {}).get(
-            "require_capacity_metadata", "download" in item and "prepare" in item
+        payload["reuse_compatible_engine"] = settings.get("kind", "serve") == "serve" and not requires_current_helper(
+            recipe, require_capacity_metadata=(builder_context or {}).get("require_capacity_metadata")
         )
         feedback.report(
             "Flare build identity: " + reference,

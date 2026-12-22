@@ -133,7 +133,7 @@ def validate_flare(value, recipe):
 def build_preparation(context):
     """Image-only build hook; never invoke Flare's capture/serve strategy."""
     from ._compat import detect_platform, scope_operation
-    from .builder import build_settings, resolve_build_source, image_reference
+    from .builder import build_settings, resolve_build_source, image_reference, requires_current_helper
 
     role = context.options.builder_context.get("kind", "serve")
     if role not in {"serve", "prepare"}:
@@ -156,10 +156,9 @@ def build_preparation(context):
     )
     # The operation-local image also makes offline preflight check the intended
     # role's image instead of serving assets or the checkpoint weights.
-    item = recipe.plugin_item("flare") or {}
-    capacity_check = "download" in item and "prepare" in item
     recipe.container = (
-        settings.get("serving_base_image") if role == "serve" and not capacity_check and not context.options.rebuild else None
+        settings.get("serving_base_image")
+        if role == "serve" and not requires_current_helper(recipe) and not context.options.rebuild else None
     ) or image_reference(settings)
     return {"build_settings": settings, "managed_image": True}
 

@@ -584,12 +584,15 @@ explicit compatibility mapping; arbitrary old or patched images are rejected.
 
 Ordinary serving can reuse a compatible published image unchanged. Hybrid
 `download` plus `prepare` selection needs additional signed capacity and GPU
-architecture metadata from the verification helper. If the serving engine is
+architecture metadata from the verification helper. An explicit
+`flare.download.deployment` also requires the helper's deployment-selection CLI,
+even when preparation capacity checks are disabled. Both requirements prevent
+unchanged reuse of an older compatible image. If the serving engine is
 compatible but that helper/packaging is behind, the builder derives an image
 from the pinned base and updates only the helper/notices. It fingerprints
 `/usr/local/bin/flare` before and after augmentation and refuses to cache an
 image if that executable changed. Source capture selected explicitly does not
-require the extra published-core metadata. Explicit `container:` references
+require the extra published-core capacity metadata. Explicit `container:` references
 remain authoritative; an old verifier missing required selection metadata can
 reuse a verified local capture, or gives an actionable error if none exists.
 Missing verifier metadata never triggers an expensive capture.

@@ -75,7 +75,7 @@ def reused_serving_engine(settings, row):
         repository = settings["image"].rsplit(":", 1)[0]
         reference = repository + ":engine-" + image_id.removeprefix("sha256:")
         command(["docker", "image", "tag", image_id, reference])
-    progress("serving_reused", "Reusing the compatible serving image unchanged; no extra capacity metadata is required")
+    progress("serving_reused", "Reusing the compatible serving image unchanged; no helper update is required for this operation")
     return {
         "image": reference,
         "message": "Reusing compatible serving image unchanged: " + reference,
